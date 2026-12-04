@@ -62,7 +62,13 @@ body,
   font-size: 15px;
   letter-spacing: -0.02em;
   color: #f8fafc;
+  text-decoration: none;
   padding-right: 6px;
+  transition: color 0.15s, opacity 0.15s;
+}
+
+.brand-logo:hover {
+  color: var(--accent);
 }
 
 .brand-logo svg {
@@ -1006,4 +1012,33 @@ code {
   padding: 1px 5px;
   border-radius: 4px;
   font-size: 11px;
+}
+
+.touch-meter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.touch-meter-track {
+  display: inline-block;
+  width: 48px;
+  height: 7px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+  border: 1px solid #334155;
+}
+
+.touch-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.08s ease-out, background-color 0.12s;
+}
+
+.touch-dyn-label {
+  font-style: italic;
+  min-width: 18px;
+  text-align: center;
 }

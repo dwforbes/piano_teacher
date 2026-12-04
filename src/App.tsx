@@ -34,6 +34,7 @@ import {
   ParsedScore,
   PracticeMode,
   ScoreProgress,
+  SheetHoldStatus,
   SheetNoteMark,
   SheetNoteStatus,
   SheetPhantomNote,
@@ -69,7 +70,12 @@ import {
   SoundInstrumentId,
   audioEngine,
 } from './engine/audioEngine';
-import { RhythmScoringSession, buildWaitModeSummary } from './engine/scoringEngine';
+import {
+  RhythmScoringSession,
+  VelocitySample,
+  buildWaitModeSummary,
+  velocityToDynamicLabel,
+} from './engine/scoringEngine';
 import { TempoMap } from './engine/tempoMap';
 import { analyzeDifficulty } from './engine/difficultyAnalyzer';
 import {
@@ -129,11 +135,13 @@ export function App() {
   const [focusLoopOnly, setFocusLoopOnly] = useState(initialSettings.focusLoopOnly);
   const [tempoPercent, setTempoPercent] = useState(initialSettings.tempoPercent);
   const [metronomeOn, setMetronomeOn] = useState(initialSettings.metronomeOn);
+  const [metronomeSubdivide, setMetronomeSubdivide] = useState(initialSettings.metronomeSubdivide);
   const [countInOn, setCountInOn] = useState(initialSettings.countInOn);
   const [backingOn, setBackingOn] = useState(initialSettings.backingOn);
   const [autoRampOn, setAutoRampOn] = useState(initialSettings.autoRampOn);
   const [waitPaced, setWaitPaced] = useState(initialSettings.waitPaced);
   const [enforceSustainHold, setEnforceSustainHold] = useState(initialSettings.enforceSustainHold);
+  const [trackTouch, setTrackTouch] = useState(initialSettings.trackTouch);
   const [expressiveTempo, setExpressiveTempo] = useState(initialSettings.expressiveTempo);
   const [streakTarget] = useState(3);
 
@@ -180,6 +188,11 @@ export function App() {
   } | null>(null);
   const [sheetNoteMarks, setSheetNoteMarks] = useState<SheetNoteMark[]>([]);
   const [sheetPhantomNotes, setSheetPhantomNotes] = useState<SheetPhantomNote[]>([]);
+  const [lastTouchVel, setLastTouchVel] = useState<{
+    vel: number;
+    midiVel: number;
+    dyn: string;
+  } | null>(null);
   const liveTimingTimerRef = useRef<number | null>(null);
   const waitPassFinishedRef = useRef<boolean>(false);
   const [lastSummary, setLastSummary] = useState<LoopAttemptSummary | null>(null);
@@ -323,6 +336,8 @@ export function App() {
   const waitSustainedChecksRef = useRef(0);
   const waitEarlyReleaseCountRef = useRef(0);
   const waitOverheldKeysRef = useRef<Set<string>>(new Set());
+  const waitVelocitySamplesRef = useRef<VelocitySample[]>([]);
+  const lastPlayedNoteByMidiRef = useRef<Map<number, NoteEvent>>(new Map());
   const waitHoldRef = useRef<{
     completedMidis: Set<number>;
     nextSliceIdx: number;
@@ -368,7 +383,36 @@ export function App() {
     setSheetNoteMarks([]);
     setSheetPhantomNotes([]);
     waitPassFinishedRef.current = false;
+    lastPlayedNoteByMidiRef.current.clear();
   }, []);
+
+  const recordSheetNoteHold = useCallback(
+    (measureNumber: number, beatInMeasure: number, midi: number, hold: SheetHoldStatus) => {
+      setSheetNoteMarks((prev) => {
+        const beatKey = Math.round(beatInMeasure * 24);
+        const idx = prev.findIndex(
+          (m) =>
+            m.measureNumber === measureNumber &&
+            Math.round(m.beatInMeasure * 24) === beatKey &&
+            m.midi === midi,
+        );
+        if (idx >= 0) {
+          const cur = prev[idx];
+          if (cur.hold === hold) return prev;
+          const next = prev.slice();
+          next[idx] = { ...cur, hold };
+          return next;
+        }
+        return [...prev, { measureNumber, beatInMeasure, midi, status: 'correct', hold }];
+      });
+    },
+    [],
+  );
+
+  const noteByIdRef = useRef(noteById);
+  noteByIdRef.current = noteById;
+  const recordSheetNoteHoldRef = useRef(recordSheetNoteHold);
+  recordSheetNoteHoldRef.current = recordSheetNoteHold;
 
   const recordSheetNoteMark = useCallback(
     (measureNumber: number, beatInMeasure: number, midi: number, status: SheetNoteStatus) => {
@@ -489,6 +533,7 @@ export function App() {
     waitSustainedChecksRef.current = 0;
     waitEarlyReleaseCountRef.current = 0;
     waitOverheldKeysRef.current.clear();
+    waitVelocitySamplesRef.current = [];
     recentCompletedRef.current = null;
     sliceIdxRef.current = 0;
     setCurrentSliceIdx(0);
@@ -552,11 +597,13 @@ export function App() {
       focusLoopOnly,
       tempoPercent,
       metronomeOn,
+      metronomeSubdivide,
       countInOn,
       backingOn,
       autoRampOn,
       waitPaced,
       enforceSustainHold,
+      trackTouch,
       expressiveTempo,
       keyRangeKey,
       colorMode,
@@ -576,11 +623,13 @@ export function App() {
     focusLoopOnly,
     tempoPercent,
     metronomeOn,
+    metronomeSubdivide,
     countInOn,
     backingOn,
     autoRampOn,
     waitPaced,
     enforceSustainHold,
+    trackTouch,
     expressiveTempo,
     keyRangeKey,
     colorMode,
@@ -713,19 +762,34 @@ export function App() {
       const loopDurationSec = Math.max(0.5, tempoMap.beatToSeconds(loopEndBeat));
 
       const countInStepBeats = 4 / startM.timeSigBeatType;
+      const countInStepSec = countInStepBeats * startSecPerBeat;
+      // Give at least 2 full bars of count-in for short meters (2/4, 2/2, 3/8) so tempo is easy to lock onto
+      const countInBars =
+        startM.timeSigBeats <= 2 || (startM.timeSigBeats === 3 && startM.timeSigBeatType === 8)
+          ? 2
+          : 1;
       const countInClicks =
-        !isResuming && countInOn && modeRef.current === 'rhythm' ? startM.timeSigBeats : 0;
+        !isResuming && countInOn && modeRef.current === 'rhythm'
+          ? startM.timeSigBeats * countInBars
+          : 0;
       const countInQuarterBeats = countInClicks * countInStepBeats;
+      const countInTotalSec = countInQuarterBeats * startSecPerBeat;
+      const subdivideCountIn = metronomeSubdivide || countInStepSec >= 0.62;
       const leadDelaySec = isResuming ? 0.03 : 0.1;
       const resumeOffsetSec = isResuming ? tempoMap.beatToSeconds(effectiveStartBeat) : 0;
       const loopAudioStartSec =
-        ctx.currentTime + leadDelaySec + countInQuarterBeats * startSecPerBeat - resumeOffsetSec;
+        ctx.currentTime + leadDelaySec + countInTotalSec - resumeOffsetSec;
       loopAudioStartSecRef.current = loopAudioStartSec;
 
-      // Schedule count-in metronome clicks aligned to actual time signature beat unit
+      // Schedule count-in metronome clicks aligned to actual time signature beat unit,
+      // plus soft off-beat "&" subdivision ticks on slow tempos (or when & Ticks is enabled)
       for (let b = 0; b < countInClicks; b++) {
-        const clickTime = ctx.currentTime + leadDelaySec + b * countInStepBeats * startSecPerBeat;
-        audioEngine.playMetronomeClick(b === 0, clickTime);
+        const clickTime = ctx.currentTime + leadDelaySec + b * countInStepSec;
+        const isDownbeat = b % startM.timeSigBeats === 0;
+        audioEngine.playMetronomeClick(isDownbeat ? 'accent' : 'beat', clickTime);
+        if (subdivideCountIn) {
+          audioEngine.playMetronomeClick('sub', clickTime + countInStepSec / 2);
+        }
       }
 
       // Schedule loop metronome clicks following the expressive TempoMap across measures
@@ -737,7 +801,14 @@ export function App() {
             const absBeat = m.startBeat + b * beatStep;
             if (absBeat < effectiveStartBeat - 0.01 || absBeat >= loopEndBeat - 1e-4) continue;
             const clickTime = loopAudioStartSec + tempoMap.beatToSeconds(absBeat);
-            audioEngine.playMetronomeClick(b === 0, clickTime);
+            audioEngine.playMetronomeClick(b === 0 ? 'accent' : 'beat', clickTime);
+            if (metronomeSubdivide) {
+              const subBeat = absBeat + beatStep / 2;
+              if (subBeat < loopEndBeat - 1e-4) {
+                const subTime = loopAudioStartSec + tempoMap.beatToSeconds(subBeat);
+                audioEngine.playMetronomeClick('sub', subTime);
+              }
+            }
           }
         }
       }
@@ -803,12 +874,18 @@ export function App() {
         if (elapsedSec < 0) {
           inCountInRef.current = true;
           currentTimedBeatRef.current = loopStartBeat;
-          const clicksRemaining = Math.ceil(-elapsedSec / (countInStepBeats * startSecPerBeat));
+          const clicksRemaining = Math.max(1, Math.ceil(-elapsedSec / Math.max(0.05, countInStepSec)));
+          const countInElapsedSec = Math.max(0, countInTotalSec + elapsedSec);
+          const beatFloat = countInElapsedSec / Math.max(0.05, countInStepSec);
+          const beatInBar = (Math.floor(beatFloat) % startM.timeSigBeats) + 1;
+          const isOffBeat = subdivideCountIn && beatFloat - Math.floor(beatFloat) >= 0.5;
+          const countFrac =
+            countInTotalSec > 0.05 ? Math.min(1, Math.max(0, countInElapsedSec / countInTotalSec)) : 0;
           setCountInDisplay(clicksRemaining);
           setNoteProgress({
-            progress: 0,
+            progress: countFrac,
             phase: 'rhythm',
-            label: `Count-in: ${clicksRemaining}`,
+            label: `Count-in: ${beatInBar}${isOffBeat ? ' &' : ''} (${clicksRemaining} left)`,
             holdingMidis: new Set(),
             beatLabel: `m.${startMeasure}`,
           });
@@ -867,7 +944,7 @@ export function App() {
           }
         }
 
-        // Collect missed notes in rhythm mode
+        // Collect missed notes & live overheld notes in rhythm mode
         if (modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const newlyMissed = rhythmSessionRef.current.collectNewlyMissed(elapsedSec * 1000);
           if (newlyMissed.length > 0) {
@@ -879,10 +956,21 @@ export function App() {
               }
             }
           }
+          const newlyOverheld = rhythmSessionRef.current.collectNewlyOverheld(elapsedSec * 1000);
+          for (const oh of newlyOverheld) {
+            const ev = noteById.get(oh.noteId);
+            if (ev) {
+              recordSheetNoteHold(ev.measureNumber, ev.beatInMeasure, ev.midi, 'long');
+            }
+          }
         }
 
         // End of loop pass -> finalize & loop again!
-        const endGraceSec = modeRef.current === 'rhythm' ? 0.24 : 0.08;
+        const rhythmWinMs = rhythmSessionRef.current?.getWindow().maxWindowMs ?? 240;
+        const endGraceSec =
+          modeRef.current === 'rhythm'
+            ? Math.max(0.28, Math.min(0.52, (rhythmWinMs + 40) / 1000))
+            : 0.08;
         if (elapsedSec >= loopDurationSec + endGraceSec) {
           if (passGen !== playbackGenRef.current) return;
           let nextTempoOverride: number | undefined;
@@ -908,6 +996,7 @@ export function App() {
       endMeasure,
       countInOn,
       metronomeOn,
+      metronomeSubdivide,
       loopNotesActive,
       loopNotesBacking,
       handleLoopComplete,
@@ -915,6 +1004,7 @@ export function App() {
       clearSheetFeedback,
       noteById,
       recordSheetNoteMark,
+      recordSheetNoteHold,
       setTimedLiveNote,
     ],
   );
@@ -969,7 +1059,7 @@ export function App() {
       restartLoopFnRef.current?.(tempoPercentRef.current, beatNow);
     }, 55);
     return () => window.clearTimeout(timer);
-  }, [tempoPercent, metronomeOn, backingOn, expressiveTempo]);
+  }, [tempoPercent, metronomeOn, metronomeSubdivide, backingOn, expressiveTempo]);
 
   // Stop if loop range, mode, or active voice filters change while playing
   useEffect(() => {
@@ -1021,6 +1111,7 @@ export function App() {
           sustainedChecks: waitSustainedChecksRef.current,
           earlyReleaseCount: waitEarlyReleaseCountRef.current,
           overheldCount: waitOverheldKeysRef.current.size,
+          velocitySamples: waitVelocitySamplesRef.current,
         });
         handleLoopComplete(summary);
         waitWrongCountRef.current = 0;
@@ -1028,6 +1119,7 @@ export function App() {
         waitSustainedChecksRef.current = 0;
         waitEarlyReleaseCountRef.current = 0;
         waitOverheldKeysRef.current.clear();
+        waitVelocitySamplesRef.current = [];
         sliceIdxRef.current = 0;
         setCurrentSliceIdx(0);
         setCursorPos({
@@ -1076,6 +1168,11 @@ export function App() {
 
       if (type === 'noteon') {
         audioEngine.noteOn(midi, velocity);
+        setLastTouchVel({
+          vel: velocity,
+          midiVel: Math.round(Math.max(1, Math.min(127, velocity * 127))),
+          dyn: velocityToDynamicLabel(velocity),
+        });
         pressedMidisRef.current.add(midi);
         setPressedMidis((prev) => {
           const next = new Set(prev);
@@ -1156,6 +1253,15 @@ export function App() {
             if (requiredMidis.has(midi)) {
               satisfiedInSliceRef.current.add(midi);
               recordSheetNoteMark(slice.measureNumber, slice.beatInMeasure, midi, 'correct');
+              const playedEv = slice.notes.find((n) => n.midi === midi);
+              if (playedEv) {
+                lastPlayedNoteByMidiRef.current.set(midi, playedEv);
+                waitVelocitySamplesRef.current.push({
+                  actualVel: velocity,
+                  targetVel: playedEv.dynamicVelocity ?? 0.68,
+                  hand: playedEv.hand,
+                });
+              }
             }
             flashKey(midi, 'correct');
             // Clear any lingering wrong-key warning immediately upon playing a correct note
@@ -1173,6 +1279,9 @@ export function App() {
             // If Hold Check is ON, also verify all sustained notes from earlier beats are still held (or pedaled)
             if (allDone && sustainedForSlice.length > 0) {
               const missingHolds = sustainedForSlice.filter((sn) => !isMidiSounding(sn.midi));
+              for (const mh of missingHolds) {
+                recordSheetNoteHold(mh.measureNumber, mh.beatInMeasure, mh.midi, 'short');
+              }
               if (enforceSustainHoldRef.current && missingHolds.length > 0) {
                 waitEarlyReleaseCountRef.current += missingHolds.length;
                 setTimedLiveNote(
@@ -1313,7 +1422,12 @@ export function App() {
         // RHYTHM MODE EVALUATION
         if (modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
-          const fb = rhythmSessionRef.current.recordNoteOn(midi, elapsedMs);
+          const rhythmWin = rhythmSessionRef.current.getWindow();
+          // Ignore warm-up key taps during early count-in before Beat 1's window opens
+          if (elapsedMs < -rhythmWin.maxWindowMs) {
+            return;
+          }
+          const fb = rhythmSessionRef.current.recordNoteOn(midi, elapsedMs, velocity);
           if (fb) {
             flashKey(midi, 'correct');
             const rounded = Math.round(fb.offsetMs);
@@ -1372,10 +1486,21 @@ export function App() {
           return next;
         });
 
-        // Record NoteOff in Rhythm Mode for note hold / articulation scoring
+        // Record NoteOff in Rhythm Mode for note hold / articulation scoring & score badges
         if (isPlayingRef.current && modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
-          rhythmSessionRef.current.recordNoteOff(midi, elapsedMs);
+          const holdFb = rhythmSessionRef.current.recordNoteOff(midi, elapsedMs);
+          if (holdFb && holdFb.kind !== 'clean') {
+            const ev = noteById.get(holdFb.noteId);
+            if (ev) {
+              recordSheetNoteHold(
+                ev.measureNumber,
+                ev.beatInMeasure,
+                ev.midi,
+                holdFb.kind === 'early' ? 'short' : 'long',
+              );
+            }
+          }
         }
 
         // If damper pedal (CC64) is down, the string keeps sustaining
@@ -1424,6 +1549,7 @@ export function App() {
       setTimedLiveNote,
       clearSheetFeedback,
       recordSheetNoteMark,
+      recordSheetNoteHold,
       recordSheetPhantom,
     ],
   );
@@ -1573,7 +1699,19 @@ export function App() {
         sustainDownRef.current = down;
         if (isPlayingRef.current && modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
-          rhythmSessionRef.current.recordSustain(down, elapsedMs);
+          const closedHolds = rhythmSessionRef.current.recordSustain(down, elapsedMs);
+          for (const holdFb of closedHolds) {
+            if (holdFb.kind === 'clean') continue;
+            const ev = noteByIdRef.current.get(holdFb.noteId);
+            if (ev) {
+              recordSheetNoteHoldRef.current(
+                ev.measureNumber,
+                ev.beatInMeasure,
+                ev.midi,
+                holdFb.kind === 'early' ? 'short' : 'long',
+              );
+            }
+          }
         }
         if (!down && pedalHeldMidisRef.current.size > 0) {
           pedalHeldMidisRef.current.clear();
@@ -1793,6 +1931,15 @@ export function App() {
       if (modeRef.current === 'wait' && isPlayingRef.current) {
         for (const m of candidates) {
           waitOverheldKeysRef.current.add(`${sliceIdxRef.current}:${m}`);
+          const prevEv = lastPlayedNoteByMidiRef.current.get(m);
+          if (prevEv) {
+            recordSheetNoteHoldRef.current(
+              prevEv.measureNumber,
+              prevEv.beatInMeasure,
+              prevEv.midi,
+              'long',
+            );
+          }
         }
       }
     }, 220);
@@ -1807,10 +1954,16 @@ export function App() {
       {/* Top Bar */}
       <header className="topbar">
         <div className="brand-group">
-          <div className="brand-logo">
+          <a
+            href="https://dennisforbes.ca/blog/microblog/2026/12/learning_piano_because_of_godel_escher_bach/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="brand-logo"
+            title="Read the story behind ClavierLab: Learning Piano Because of Gödel, Escher, Bach"
+          >
             <Music size={18} />
             <span>ClavierLab</span>
-          </div>
+          </a>
 
           <select
             className="score-select"
@@ -2176,6 +2329,14 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`btn btn-pill ${metronomeSubdivide ? 'active' : ''}`}
+            onClick={() => setMetronomeSubdivide((v) => !v)}
+            title="Add soft off-beat '&' subdivision ticks between main beats during playback (slow count-ins automatically include '&' ticks)"
+          >
+            &amp; Ticks
+          </button>
+          <button
+            type="button"
             className={`btn btn-pill ${countInOn ? 'active' : ''}`}
             onClick={() => setCountInOn((v) => !v)}
           >
@@ -2192,14 +2353,24 @@ export function App() {
             </button>
           )}
           {mode !== 'listen' && (
-            <button
-              type="button"
-              className={`btn btn-pill ${enforceSustainHold ? 'active' : ''}`}
-              onClick={() => setEnforceSustainHold((v) => !v)}
-              title="Hold Check: require sustained notes (whole/half/tied notes) to stay held by finger or sustain pedal while moving notes play against them"
-            >
-              Hold Check
-            </button>
+            <>
+              <button
+                type="button"
+                className={`btn btn-pill ${enforceSustainHold ? 'active' : ''}`}
+                onClick={() => setEnforceSustainHold((v) => !v)}
+                title="Hold Check: require sustained notes (whole/half/tied notes) to stay held by finger or sustain pedal while moving notes play against them"
+              >
+                Hold Check
+              </button>
+              <button
+                type="button"
+                className={`btn btn-pill ${trackTouch ? 'active' : ''}`}
+                onClick={() => setTrackTouch((v) => !v)}
+                title="Touch / Dynamics: show a live velocity meter (pp–ff) and score your touch evenness or dynamic contrast separately without affecting pass score"
+              >
+                Touch / Dyn
+              </button>
+            </>
           )}
           {score.tempoEvents.length > 1 && (
             <button
@@ -2457,6 +2628,40 @@ export function App() {
         </div>
 
         <div className="telemetry-right">
+          {trackTouch && (
+            <span
+              className="stat-chip touch-meter-chip"
+              title={
+                lastTouchVel
+                  ? `Live MIDI velocity: ${lastTouchVel.midiVel}/127 (${lastTouchVel.dyn})`
+                  : 'Play a key on your controller to see live touch velocity (pp–ff)'
+              }
+            >
+              <span>Touch:</span>
+              <span className="touch-meter-track">
+                <span
+                  className="touch-meter-fill"
+                  style={{
+                    width: `${lastTouchVel ? Math.round(lastTouchVel.vel * 100) : 0}%`,
+                    background:
+                      !lastTouchVel
+                        ? '#64748b'
+                        : lastTouchVel.vel < 0.48
+                          ? '#38bdf8'
+                          : lastTouchVel.vel < 0.78
+                            ? '#34d399'
+                            : '#f59e0b',
+                  }}
+                />
+              </span>
+              <strong className="touch-dyn-label">{lastTouchVel ? lastTouchVel.dyn : '—'}</strong>
+              {expectedNotes[0]?.dynamicVelocity !== undefined && (
+                <span className="muted">
+                  (target <em>{velocityToDynamicLabel(expectedNotes[0].dynamicVelocity)}</em>)
+                </span>
+              )}
+            </span>
+          )}
           {mode === 'wait' && activeSlices.length > 0 && (
             <span className="stat-chip">
               Step {Math.min(currentSliceIdx + 1, activeSlices.length)} / {activeSlices.length}
@@ -2471,10 +2676,13 @@ export function App() {
           {lastSummary && (
             <span
               className={`stat-chip score-badge ${lastSummary.passed ? 'passed' : 'retry'}`}
-              title={`Hits: ${lastSummary.hitCount}/${lastSummary.expectedCount} | Wrong: ${lastSummary.wrongNoteCount} | Hold: ${lastSummary.holdScore}% (${lastSummary.earlyReleaseCount} cut short · ${lastSummary.overheldCount} held too long)${lastSummary.mode === 'rhythm' ? ` | Avg timing: ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms` : ''}`}
+              title={`Hits: ${lastSummary.hitCount}/${lastSummary.expectedCount} | Wrong: ${lastSummary.wrongNoteCount} | Hold: ${lastSummary.holdScore}% (${lastSummary.earlyReleaseCount} cut short · ${lastSummary.overheldCount} held too long)${trackTouch && lastSummary.touchScore !== undefined ? ` | ${lastSummary.touchMode === 'dynamics' ? 'Dynamics' : 'Touch'}: ${lastSummary.touchScore}% (${lastSummary.touchHint})` : ''}${lastSummary.mode === 'rhythm' ? ` | Avg timing: ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms` : ''}`}
             >
               Last Loop: <strong>{lastSummary.overallScore}%</strong> (Pitch{' '}
               {lastSummary.pitchAccuracy}% · Hold {lastSummary.holdScore}%
+              {trackTouch && lastSummary.touchScore !== undefined
+                ? ` · ${lastSummary.touchMode === 'dynamics' ? 'Dyn' : 'Touch'} ${lastSummary.touchScore}%`
+                : ''}
               {lastSummary.mode === 'rhythm'
                 ? ` · Timing ${lastSummary.timingScore}% · ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms`
                 : ''}

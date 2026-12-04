@@ -8,11 +8,13 @@ export interface UserSettings {
   focusLoopOnly: boolean;
   tempoPercent: number;
   metronomeOn: boolean;
+  metronomeSubdivide: boolean;
   countInOn: boolean;
   backingOn: boolean;
   autoRampOn: boolean;
   waitPaced: boolean;
   enforceSustainHold: boolean;
+  trackTouch: boolean;
   expressiveTempo: boolean;
   keyRangeKey: '61' | '76' | '88';
   colorMode: ColorMode;
@@ -33,11 +35,13 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   focusLoopOnly: true,
   tempoPercent: 65,
   metronomeOn: true,
+  metronomeSubdivide: false,
   countInOn: true,
   backingOn: true,
   autoRampOn: true,
   waitPaced: true,
   enforceSustainHold: false,
+  trackTouch: false,
   expressiveTempo: true,
   keyRangeKey: '61',
   colorMode: 'hand',
@@ -91,6 +95,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.metronomeOn === 'boolean'
           ? parsed.metronomeOn
           : DEFAULT_USER_SETTINGS.metronomeOn,
+      metronomeSubdivide:
+        typeof parsed.metronomeSubdivide === 'boolean'
+          ? parsed.metronomeSubdivide
+          : DEFAULT_USER_SETTINGS.metronomeSubdivide,
       countInOn:
         typeof parsed.countInOn === 'boolean'
           ? parsed.countInOn
@@ -111,6 +119,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.enforceSustainHold === 'boolean'
           ? parsed.enforceSustainHold
           : DEFAULT_USER_SETTINGS.enforceSustainHold,
+      trackTouch:
+        typeof parsed.trackTouch === 'boolean'
+          ? parsed.trackTouch
+          : DEFAULT_USER_SETTINGS.trackTouch,
       expressiveTempo:
         typeof parsed.expressiveTempo === 'boolean'
           ? parsed.expressiveTempo

@@ -56,6 +56,7 @@ const MMC_LABELS: Record<number, string> = {
 
 export class MidiManager {
   private access: MIDIAccess | null = null;
+  private initPromise: Promise<void> | null = null;
   private selectedDeviceId: string | null = null; // null = listen to all inputs
   private sysexEnabled = false;
   private noteListeners = new Set<NoteListener>();
@@ -65,7 +66,33 @@ export class MidiManager {
   private status: MidiStatus = 'idle';
   private error: string | undefined;
 
+  // Deduplication & keybed contact-bounce protection
+  private activeNotes = new Set<number>();
+  private lastNoteOnMs = new Map<number, number>();
+  private lastNoteOffMs = new Map<number, number>();
+
   public async init(): Promise<void> {
+    // Single-flight guard: prevents React StrictMode double-mount from requesting
+    // two separate MIDIAccess handles in Chrome and firing every MIDI note twice!
+    if (this.access) {
+      this.emitState();
+      return;
+    }
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+
+    this.initPromise = this.doInit();
+    try {
+      await this.initPromise;
+    } finally {
+      if (!this.access) {
+        this.initPromise = null;
+      }
+    }
+  }
+
+  private async doInit(): Promise<void> {
     if (typeof navigator === 'undefined' || !('requestMIDIAccess' in navigator)) {
       this.status = 'unsupported';
       this.error = 'Web MIDI API is not supported in this browser. Use Chrome, Edge, or Brave.';
@@ -176,7 +203,8 @@ export class MidiManager {
     if (!data || data.length < 2) return;
 
     const statusByte = data[0];
-    const timestampMs = typeof msg.timeStamp === 'number' ? msg.timeStamp : performance.now();
+    const timestampMs = typeof msg.timeStamp === 'number' && msg.timeStamp > 0 ? msg.timeStamp : performance.now();
+    const dedupNowMs = performance.now();
 
     // Handle MIDI Machine Control (MMC) SysEx: F0 7F <deviceId> 06 <cmd> F7
     if (statusByte === 0xf0 && data.length >= 6 && data[1] === 0x7f && data[3] === 0x06) {
@@ -198,6 +226,23 @@ export class MidiManager {
     const data2 = data.length > 2 ? data[2] : 0;
 
     if (command === 0x90 && data2 > 0) {
+      // Deduplicate double-triggers (dual-channel / multi-port / rubber-dome press bounce)
+      // and spurious low-velocity release-bounce glitches right after NoteOff.
+      const prevOn = this.lastNoteOnMs.get(data1);
+      if (prevOn !== undefined && dedupNowMs - prevOn < 45) {
+        return;
+      }
+      if (this.activeNotes.has(data1) && prevOn !== undefined && dedupNowMs - prevOn < 75) {
+        return;
+      }
+      const prevOff = this.lastNoteOffMs.get(data1);
+      if (prevOff !== undefined && dedupNowMs - prevOff < 55 && data2 <= 12) {
+        return;
+      }
+
+      this.activeNotes.add(data1);
+      this.lastNoteOnMs.set(data1, dedupNowMs);
+
       const sig: MidiRawSignal = {
         kind: 'note',
         channel,
@@ -219,6 +264,13 @@ export class MidiManager {
       };
       this.noteListeners.forEach((fn) => fn(ev));
     } else if (command === 0x80 || (command === 0x90 && data2 === 0)) {
+      // Ignore duplicate NoteOff messages if the note is already released
+      if (!this.activeNotes.has(data1)) {
+        return;
+      }
+      this.activeNotes.delete(data1);
+      this.lastNoteOffMs.set(data1, dedupNowMs);
+
       const ev: MidiNoteEvent = {
         type: 'noteoff',
         channel,

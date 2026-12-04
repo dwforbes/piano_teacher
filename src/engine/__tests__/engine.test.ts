@@ -17,7 +17,9 @@ import { buildFullJesuJoyXml } from '../../scores/holidayScores';
 import {
   RhythmScoringSession,
   buildWaitModeSummary,
+  computeTouchScore,
   getTimingWindow,
+  velocityToDynamicLabel,
 } from '../scoringEngine';
 import { NoteEvent } from '../../types/music';
 
@@ -111,7 +113,7 @@ describe('RhythmScoringSession', () => {
       makeNote({ id: 'n2', midi: 67, startBeat: 1, measureNumber: 1 }),
       makeNote({ id: 'n3', midi: 68, startBeat: 2, measureNumber: 2 }),
     ];
-    const win = getTimingWindow(100);
+    const win = getTimingWindow(100, 60);
     const session = new RhythmScoringSession({
       notes,
       loopStartBeat: 0,
@@ -144,6 +146,60 @@ describe('RhythmScoringSession', () => {
     expect(summary.wrongNoteCount).toBe(1);
     expect(summary.passed).toBe(false);
     expect(summary.measureScores[2]).toBe(0);
+  });
+
+  it('keeps Pitch Accuracy at 100% when right pitches are played slightly early/late at slow tempos (Sugar Plum Fairy mm.1-4)', () => {
+    // 68 BPM at 65% practice tempo => ~44 BPM (1364ms per quarter, 682ms per eighth)
+    const bpm = 44;
+    const msPerBeat = 60000 / bpm;
+    // Intro LH sequence: E3, B2, E3, B2 | G3, B2, G3, B2
+    const seq = [
+      { midi: 52, startBeat: 0, m: 1 },
+      { midi: 47, startBeat: 0.5, m: 1 },
+      { midi: 52, startBeat: 1.0, m: 1 },
+      { midi: 47, startBeat: 1.5, m: 1 },
+      { midi: 55, startBeat: 2.0, m: 2 },
+      { midi: 47, startBeat: 2.5, m: 2 },
+      { midi: 55, startBeat: 3.0, m: 2 },
+      { midi: 47, startBeat: 3.5, m: 2 },
+    ];
+    const notes = seq.map((s, idx) =>
+      makeNote({
+        id: `sp_${idx}`,
+        midi: s.midi,
+        startBeat: s.startBeat,
+        durationBeats: 0.5,
+        soundingDurationBeats: 0.5,
+        measureNumber: s.m,
+        hand: 'LH',
+      }),
+    );
+
+    const session = new RhythmScoringSession({
+      notes,
+      loopStartBeat: 0,
+      bpm,
+      tempoPercent: 65,
+      startMeasure: 1,
+      endMeasure: 2,
+    });
+
+    // Play every single right pitch ~220ms late (previously rejected as wrong pitch + missed!)
+    for (const s of seq) {
+      const t = s.startBeat * msPerBeat + 220;
+      const fb = session.recordNoteOn(s.midi, t);
+      expect(fb).not.toBeNull();
+      expect(fb?.status).toBe('late');
+      session.recordNoteOff(s.midi, t + 0.45 * msPerBeat);
+    }
+
+    const summary = session.finalize(90, 4 * msPerBeat + 300);
+    expect(summary.pitchAccuracy).toBe(100);
+    expect(summary.wrongNoteCount).toBe(0);
+    expect(summary.missedCount).toBe(0);
+    // Timing score accurately reflects being ~220ms late without destroying pitch score
+    expect(summary.timingScore).toBeGreaterThan(40);
+    expect(summary.timingScore).toBeLessThan(85);
   });
 });
 
@@ -467,5 +523,51 @@ describe('getSustainedNotesAtBeat (polyphonic hold tracking)', () => {
     expect(wSloppy.holdScore).toBeLessThan(70);
     expect(wSloppy.earlyReleaseCount).toBe(2);
     expect(wSloppy.overheldCount).toBe(2);
+  });
+
+  it('evaluates Touch / Dynamics accurately (expressive p/f contrast and evenness/balance)', () => {
+    expect(velocityToDynamicLabel(0.28)).toBe('pp');
+    expect(velocityToDynamicLabel(0.42)).toBe('p');
+    expect(velocityToDynamicLabel(0.68)).toBe('mf');
+    expect(velocityToDynamicLabel(0.92)).toBe('ff');
+
+    // Expressive passage with p (0.44) -> f (0.82) contrast
+    const goodDyn = computeTouchScore([
+      { actualVel: 0.42, targetVel: 0.44, hand: 'RH' },
+      { actualVel: 0.45, targetVel: 0.44, hand: 'RH' },
+      { actualVel: 0.80, targetVel: 0.82, hand: 'RH' },
+      { actualVel: 0.85, targetVel: 0.82, hand: 'RH' },
+    ]);
+    expect(goodDyn?.touchMode).toBe('dynamics');
+    expect(goodDyn?.touchScore).toBe(100);
+
+    // Flat dynamics ignoring p -> f contrast scores lower
+    const flatDyn = computeTouchScore([
+      { actualVel: 0.78, targetVel: 0.44, hand: 'RH' },
+      { actualVel: 0.80, targetVel: 0.44, hand: 'RH' },
+      { actualVel: 0.78, targetVel: 0.82, hand: 'RH' },
+      { actualVel: 0.79, targetVel: 0.82, hand: 'RH' },
+    ]);
+    expect(flatDyn?.touchMode).toBe('dynamics');
+    expect(flatDyn!.touchScore).toBeLessThan(80);
+
+    // Uniform-dynamic passage: even touch scores 100%, spiky/uneven touch scores lower
+    const even = computeTouchScore([
+      { actualVel: 0.65, targetVel: 0.68, hand: 'LH' },
+      { actualVel: 0.68, targetVel: 0.68, hand: 'LH' },
+      { actualVel: 0.63, targetVel: 0.68, hand: 'LH' },
+      { actualVel: 0.66, targetVel: 0.68, hand: 'LH' },
+    ]);
+    expect(even?.touchMode).toBe('evenness');
+    expect(even?.touchScore).toBe(100);
+
+    const spiky = computeTouchScore([
+      { actualVel: 0.25, targetVel: 0.68, hand: 'LH' },
+      { actualVel: 0.96, targetVel: 0.68, hand: 'LH' },
+      { actualVel: 0.30, targetVel: 0.68, hand: 'LH' },
+      { actualVel: 0.92, targetVel: 0.68, hand: 'LH' },
+    ]);
+    expect(spiky?.touchMode).toBe('evenness');
+    expect(spiky!.touchScore).toBeLessThan(55);
   });
 });

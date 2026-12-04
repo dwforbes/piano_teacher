@@ -3,6 +3,7 @@ import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import {
   Hand,
   HandFilter,
+  SheetHoldStatus,
   SheetNoteMark,
   SheetNoteStatus,
   SheetPhantomNote,
@@ -251,8 +252,9 @@ function applyNoteFeedbackOverlay(
   const measureList = graphic?.MeasureList;
   if (!Array.isArray(measureList)) return;
 
-  // Build fast lookup for notehead marks by `${measureNum}:${beatKey}:${midi}`
+  // Build fast lookup for notehead marks and hold-duration indicators by `${measureNum}:${beatKey}:${midi}`
   const markMap = new Map<string, SheetNoteStatus>();
+  const holdMap = new Map<string, SheetHoldStatus>();
   for (const m of noteMarks) {
     const beatKey = Math.round(m.beatInMeasure * 24);
     const key = `${m.measureNumber}:${beatKey}:${m.midi}`;
@@ -261,7 +263,18 @@ function applyNoteFeedbackOverlay(
     if (!existing || m.status === 'wrong' || (m.status === 'warn' && existing === 'correct')) {
       markMap.set(key, m.status);
     }
+    if (m.hold) {
+      holdMap.set(key, m.hold);
+    }
   }
+
+  interface PendingHoldBadge {
+    svg: SVGSVGElement;
+    cx: number;
+    bottomY: number;
+    hold: SheetHoldStatus;
+  }
+  const pendingHoldBadges: PendingHoldBadge[] = [];
 
   interface MeasureStaffAnchor {
     svg: SVGSVGElement;
@@ -340,16 +353,19 @@ function applyNoteFeedbackOverlay(
               const headEl = headNodes[keyIndex] ?? headNodes[0];
               if (!headEl) continue;
 
-              // Record beat X coordinate and occupied notehead position for phantom placement
+              // Record beat X coordinate and occupied notehead position for phantom & hold placement
+              let headCx: number | null = null;
+              let headBottomY: number | null = null;
               try {
                 const bbox = (headEl as SVGGraphicsElement).getBBox();
                 if (bbox.width > 0) {
-                  const cx = bbox.x + bbox.width / 2;
+                  headCx = bbox.x + bbox.width / 2;
+                  headBottomY = bbox.y + bbox.height;
                   const cy = bbox.y + bbox.height / 2;
                   if (!beatXMap.has(`${mNum}:${beatKey}`)) {
-                    beatXMap.set(`${mNum}:${beatKey}`, cx);
+                    beatXMap.set(`${mNum}:${beatKey}`, headCx);
                   }
-                  occupiedSpots.push({ mNum, hand: staffHand, cx, cy });
+                  occupiedSpots.push({ mNum, hand: staffHand, cx: headCx, cy });
                 }
               } catch {
                 // Ignore if element is temporarily detached
@@ -365,6 +381,21 @@ function applyNoteFeedbackOverlay(
                 colorizeNoteheadGroup(headEl, NOTE_STATUS_COLORS[status], true);
               } else if (headEl.getAttribute('data-clavier-mark') === '1') {
                 colorizeNoteheadGroup(headEl, '#000000', false);
+              }
+
+              // Queue hold/duration badge ('short' = cut early, 'long' = held too long)
+              const holdStatus =
+                holdMap.get(`${mNum}:${beatKey}:${midi}`) ??
+                holdMap.get(`${mNum}:${beatKey - 1}:${midi}`) ??
+                holdMap.get(`${mNum}:${beatKey + 1}:${midi}`);
+              const targetSvg = noteSvg.ownerSVGElement ?? measureSvg;
+              if (holdStatus && targetSvg && headCx !== null && headBottomY !== null) {
+                pendingHoldBadges.push({
+                  svg: targetSvg,
+                  cx: headCx,
+                  bottomY: headBottomY,
+                  hold: holdStatus,
+                });
               }
             }
           }
@@ -383,9 +414,9 @@ function applyNoteFeedbackOverlay(
     }
   }
 
-  if (phantomNotes.length === 0) return;
+  if (phantomNotes.length === 0 && pendingHoldBadges.length === 0) return;
 
-  // Group phantom rendering layers by target SVG element
+  // Group overlay rendering layers by target SVG element
   const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
   const getLayer = (svg: SVGSVGElement): SVGGElement => {
     let g = layerBySvg.get(svg);
@@ -398,6 +429,89 @@ function applyNoteFeedbackOverlay(
     }
     return g;
   };
+
+  // Draw hold/duration badges under notes that were cut short (━━| short) or held too long (━━━▶ long)
+  const placedHoldCoords: Array<{ cx: number; y: number }> = [];
+  for (const hb of pendingHoldBadges) {
+    let y = hb.bottomY + 6.5;
+    // Gently stagger vertically if multiple notes in a chord carry hold badges
+    while (
+      placedHoldCoords.some((p) => Math.abs(p.cx - hb.cx) < 16 && Math.abs(p.y - y) < 13)
+    ) {
+      y += 13;
+    }
+    placedHoldCoords.push({ cx: hb.cx, y });
+
+    const layer = getLayer(hb.svg);
+    const g = document.createElementNS(SVG_NS, 'g');
+    g.setAttribute('class', 'clavier-hold-mark');
+
+    if (hb.hold === 'short') {
+      // Amber shortened bar with crisp vertical cut-off tick: ━━| + "short"
+      const bar = document.createElementNS(SVG_NS, 'line');
+      bar.setAttribute('x1', String(hb.cx - 5.5));
+      bar.setAttribute('x2', String(hb.cx + 3.5));
+      bar.setAttribute('y1', String(y));
+      bar.setAttribute('y2', String(y));
+      bar.setAttribute('stroke', '#d97706');
+      bar.setAttribute('stroke-width', '2');
+      bar.setAttribute('stroke-linecap', 'round');
+      g.appendChild(bar);
+
+      const cut = document.createElementNS(SVG_NS, 'line');
+      cut.setAttribute('x1', String(hb.cx + 3.5));
+      cut.setAttribute('x2', String(hb.cx + 3.5));
+      cut.setAttribute('y1', String(y - 3.5));
+      cut.setAttribute('y2', String(y + 3.5));
+      cut.setAttribute('stroke', '#d97706');
+      cut.setAttribute('stroke-width', '2');
+      cut.setAttribute('stroke-linecap', 'round');
+      g.appendChild(cut);
+
+      const lbl = document.createElementNS(SVG_NS, 'text');
+      lbl.setAttribute('x', String(hb.cx));
+      lbl.setAttribute('y', String(y + 9));
+      lbl.setAttribute('text-anchor', 'middle');
+      lbl.setAttribute('font-size', '7.5');
+      lbl.setAttribute('font-weight', '700');
+      lbl.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+      lbl.setAttribute('fill', '#b45309');
+      lbl.textContent = 'short';
+      g.appendChild(lbl);
+    } else {
+      // Orange extended tail arrow: ━━━▶ + "long"
+      const tail = document.createElementNS(SVG_NS, 'line');
+      tail.setAttribute('x1', String(hb.cx - 4.5));
+      tail.setAttribute('x2', String(hb.cx + 10.5));
+      tail.setAttribute('y1', String(y));
+      tail.setAttribute('y2', String(y));
+      tail.setAttribute('stroke', '#ea580c');
+      tail.setAttribute('stroke-width', '2');
+      tail.setAttribute('stroke-linecap', 'round');
+      g.appendChild(tail);
+
+      const arrow = document.createElementNS(SVG_NS, 'polygon');
+      arrow.setAttribute(
+        'points',
+        `${hb.cx + 9.5},${y - 3.2} ${hb.cx + 14.5},${y} ${hb.cx + 9.5},${y + 3.2}`,
+      );
+      arrow.setAttribute('fill', '#ea580c');
+      g.appendChild(arrow);
+
+      const lbl = document.createElementNS(SVG_NS, 'text');
+      lbl.setAttribute('x', String(hb.cx + 4));
+      lbl.setAttribute('y', String(y + 9));
+      lbl.setAttribute('text-anchor', 'middle');
+      lbl.setAttribute('font-size', '7.5');
+      lbl.setAttribute('font-weight', '700');
+      lbl.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+      lbl.setAttribute('fill', '#c2410c');
+      lbl.textContent = 'long';
+      g.appendChild(lbl);
+    }
+
+    layer.appendChild(g);
+  }
 
   for (const ph of phantomNotes) {
     const targetHand: Hand = handFilter !== 'both' ? handFilter : ph.hand;

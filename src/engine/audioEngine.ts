@@ -348,8 +348,16 @@ export class PianoAudioEngine {
     this.stopLiveVoices();
   }
 
-  /** Crisp metronome click (tracked in scheduledStops so stopping immediately cancels future clicks) */
-  public playMetronomeClick(accent: boolean, whenSec?: number): void {
+  /**
+   * Crisp metronome click (tracked in scheduledStops so stopping immediately cancels future clicks).
+   * Supports 'accent' (downbeat), 'beat' (main beat), and 'sub' (soft off-beat "&" subdivision tick).
+   */
+  public playMetronomeClick(
+    kind: boolean | 'accent' | 'beat' | 'sub',
+    whenSec?: number,
+  ): void {
+    const level: 'accent' | 'beat' | 'sub' =
+      typeof kind === 'boolean' ? (kind ? 'accent' : 'beat') : kind;
     const ctx = this.ensureContext();
     const t = whenSec !== undefined ? Math.max(ctx.currentTime, whenSec) : ctx.currentTime;
 
@@ -357,12 +365,26 @@ export class PianoAudioEngine {
     const gain = ctx.createGain();
 
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(accent ? 1320 : 880, t);
-    osc.frequency.exponentialRampToValueAtTime(accent ? 660 : 440, t + 0.035);
-
-    gain.gain.setValueAtTime(0.0001, t);
-    gain.gain.linearRampToValueAtTime(accent ? 0.28 : 0.16, t + 0.003);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+    if (level === 'accent') {
+      osc.frequency.setValueAtTime(1320, t);
+      osc.frequency.exponentialRampToValueAtTime(660, t + 0.035);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(0.28, t + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+    } else if (level === 'beat') {
+      osc.frequency.setValueAtTime(880, t);
+      osc.frequency.exponentialRampToValueAtTime(440, t + 0.035);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(0.17, t + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.048);
+    } else {
+      // Subtle off-beat "&" subdivision tick
+      osc.frequency.setValueAtTime(660, t);
+      osc.frequency.exponentialRampToValueAtTime(380, t + 0.022);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(0.085, t + 0.002);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.032);
+    }
 
     osc.connect(gain);
     gain.connect(this.masterGain ?? ctx.destination);

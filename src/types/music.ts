@@ -114,12 +114,15 @@ export interface NoteHitFeedback {
 }
 
 export type SheetNoteStatus = 'correct' | 'warn' | 'wrong';
+export type SheetHoldStatus = 'short' | 'long';
 
 export interface SheetNoteMark {
   measureNumber: number;
   beatInMeasure: number;
   midi: number;
   status: SheetNoteStatus;
+  /** Optional hold/duration feedback badge drawn below the notehead ('short' = cut early, 'long' = held too long) */
+  hold?: SheetHoldStatus;
 }
 
 export interface SheetPhantomNote {
@@ -147,6 +150,10 @@ export interface LoopAttemptSummary {
   holdScore: number;
   earlyReleaseCount: number;
   overheldCount: number;
+  /** Optional velocity-based Touch / Dynamics score (0–100) — never reduces overall pass score */
+  touchScore?: number;
+  touchMode?: 'dynamics' | 'evenness';
+  touchHint?: string;
   overallScore: number; // 0-100
   avgOffsetMs: number; // signed average offset
   meanAbsOffsetMs: number;
