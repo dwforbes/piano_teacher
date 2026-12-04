@@ -1,0 +1,612 @@
+import { CacheStorage, ElectricPiano, Soundfont, SplendidGrandPiano } from 'smplr';
+
+export type SoundInstrumentId =
+  | 'synth_piano'
+  | 'synth_harpsichord'
+  | 'grand_piano'
+  | 'harpsichord'
+  | 'church_organ'
+  | 'reed_organ'
+  | 'clavinet'
+  | 'electric_piano'
+  | 'celesta'
+  | 'strings';
+
+export interface InstrumentOption {
+  id: SoundInstrumentId;
+  label: string;
+  group: 'Instant (Offline)' | 'Baroque & Keyboard' | 'Ensemble & Keys';
+}
+
+export const INSTRUMENT_OPTIONS: InstrumentOption[] = [
+  { id: 'synth_piano', label: 'Instant Piano (Synth)', group: 'Instant (Offline)' },
+  { id: 'synth_harpsichord', label: 'Instant Harpsichord (Synth)', group: 'Instant (Offline)' },
+  { id: 'grand_piano', label: 'Concert Grand Piano', group: 'Baroque & Keyboard' },
+  { id: 'harpsichord', label: 'Harpsichord (Baroque)', group: 'Baroque & Keyboard' },
+  { id: 'church_organ', label: 'Church Pipe Organ', group: 'Baroque & Keyboard' },
+  { id: 'reed_organ', label: 'Reed Organ', group: 'Baroque & Keyboard' },
+  { id: 'clavinet', label: 'Clavinet', group: 'Baroque & Keyboard' },
+  { id: 'electric_piano', label: 'Electric Piano (EP200)', group: 'Ensemble & Keys' },
+  { id: 'celesta', label: 'Celesta', group: 'Ensemble & Keys' },
+  { id: 'strings', label: 'String Ensemble', group: 'Ensemble & Keys' },
+];
+
+interface ActiveVoice {
+  stop: (releaseSec?: number) => void;
+}
+
+interface SampledPlayer {
+  start(sample: {
+    note: number;
+    time?: number;
+    duration?: number;
+    velocity?: number;
+  }): (time?: number) => void;
+  stop(sample?: number | string | { stopId?: string | number; time?: number }): void;
+}
+
+function midiToFreq(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+/**
+ * Low-latency Web Audio Multi-Instrument Engine:
+ * - Zero-latency offline synths (Warm Piano + Plucked Harpsichord)
+ * - Cached sampled instruments via smplr (Grand Piano, Harpsichord, Pipe Organ,
+ *   Reed Organ, Clavinet, Electric Piano, Celesta, String Ensemble)
+ * - Crisp metronome click generator & Sustain pedal (CC64) support
+ */
+export class PianoAudioEngine {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private storage: CacheStorage | null = null;
+
+  private activeLiveVoices = new Map<number, ActiveVoice>();
+  private sustainedNotes = new Set<number>();
+  private sustainDown = false;
+  private scheduledStops: Array<() => void> = [];
+
+  private loadedPlayers = new Map<SoundInstrumentId, SampledPlayer>();
+  private loadingPromises = new Map<SoundInstrumentId, Promise<SampledPlayer>>();
+  private currentInstrument: SoundInstrumentId = 'synth_piano';
+  private volume = 0.75;
+
+  public ensureContext(): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+
+      this.compressor = this.ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -14;
+      this.compressor.knee.value = 18;
+      this.compressor.ratio.value = 4;
+      this.compressor.attack.value = 0.003;
+      this.compressor.release.value = 0.15;
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.volume;
+
+      this.compressor.connect(this.masterGain);
+      this.masterGain.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+    return this.ctx;
+  }
+
+  private getStorage(): CacheStorage | undefined {
+    if (typeof caches === 'undefined') return undefined;
+    if (!this.storage) {
+      this.storage = new CacheStorage('clavierlab-smplr-v1');
+    }
+    return this.storage;
+  }
+
+  public getCurrentTime(): number {
+    return this.ensureContext().currentTime;
+  }
+
+  public setVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1, v));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  public getInstrument(): SoundInstrumentId {
+    return this.currentInstrument;
+  }
+
+  public isInstrumentLoaded(id: SoundInstrumentId): boolean {
+    if (id === 'synth_piano' || id === 'synth_harpsichord') return true;
+    return this.loadedPlayers.has(id);
+  }
+
+  public async setInstrument(id: SoundInstrumentId): Promise<boolean> {
+    if (id === 'synth_piano' || id === 'synth_harpsichord') {
+      this.stopLiveVoices();
+      this.currentInstrument = id;
+      return true;
+    }
+
+    if (this.loadedPlayers.has(id)) {
+      this.stopLiveVoices();
+      this.currentInstrument = id;
+      return true;
+    }
+
+    try {
+      let loadPromise = this.loadingPromises.get(id);
+      if (!loadPromise) {
+        loadPromise = this.loadSampledInstrument(id);
+        this.loadingPromises.set(id, loadPromise);
+      }
+      const player = await loadPromise;
+      this.loadedPlayers.set(id, player);
+      this.loadingPromises.delete(id);
+      this.stopLiveVoices();
+      this.currentInstrument = id;
+      return true;
+    } catch {
+      this.loadingPromises.delete(id);
+      return false;
+    }
+  }
+
+  private async loadSampledInstrument(id: SoundInstrumentId): Promise<SampledPlayer> {
+    const ctx = this.ensureContext();
+    const destination = this.compressor ?? ctx.destination;
+    const storage = this.getStorage();
+
+    if (id === 'grand_piano') {
+      const piano = new SplendidGrandPiano(ctx, { destination, storage });
+      await piano.load;
+      return piano;
+    }
+
+    if (id === 'electric_piano') {
+      const ep = new ElectricPiano(ctx, {
+        instrument: 'WurlitzerEP200',
+        destination,
+        storage,
+      });
+      await ep.load;
+      return {
+        start: (sample) => {
+          ep.start(sample);
+          return () => ep.stop(sample.note);
+        },
+        stop: (sample) => {
+          if (typeof sample === 'number' || typeof sample === 'string') {
+            ep.stop(sample);
+          } else {
+            ep.stop();
+          }
+        },
+      };
+    }
+
+    const soundfontMap: Record<string, { instrument: string; loop: boolean }> = {
+      harpsichord: { instrument: 'harpsichord', loop: false },
+      church_organ: { instrument: 'church_organ', loop: true },
+      reed_organ: { instrument: 'reed_organ', loop: true },
+      clavinet: { instrument: 'clavinet', loop: false },
+      celesta: { instrument: 'celesta', loop: false },
+      strings: { instrument: 'string_ensemble_1', loop: true },
+    };
+
+    const spec = soundfontMap[id];
+    if (!spec) {
+      throw new Error(`Unknown sampled instrument: ${id}`);
+    }
+    const sf = new Soundfont(ctx, {
+      instrument: spec.instrument,
+      kit: 'MusyngKite',
+      loadLoopData: spec.loop,
+      destination,
+      storage,
+    });
+    await sf.load;
+    return sf;
+  }
+
+  public setSustain(down: boolean): void {
+    this.sustainDown = down;
+    if (!down) {
+      for (const midi of this.sustainedNotes) {
+        const voice = this.activeLiveVoices.get(midi);
+        if (voice) {
+          voice.stop(0.18);
+          this.activeLiveVoices.delete(midi);
+        }
+      }
+      this.sustainedNotes.clear();
+    }
+  }
+
+  /** Trigger a live note from the user's MIDI controller or virtual keyboard */
+  public noteOn(midi: number, velocity = 0.78): void {
+    const ctx = this.ensureContext();
+    this.sustainedNotes.delete(midi);
+
+    const prev = this.activeLiveVoices.get(midi);
+    if (prev) {
+      prev.stop(0.04);
+      this.activeLiveVoices.delete(midi);
+    }
+
+    const sampled = this.loadedPlayers.get(this.currentInstrument);
+    if (sampled) {
+      // Harpsichord & pipe organ have naturally consistent touch dynamics
+      const effectiveVel =
+        this.currentInstrument === 'harpsichord' || this.currentInstrument === 'church_organ'
+          ? Math.max(0.72, velocity)
+          : velocity;
+      const stopFn = sampled.start({
+        note: midi,
+        velocity: Math.round(Math.max(18, Math.min(127, effectiveVel * 127))),
+      });
+      this.activeLiveVoices.set(midi, {
+        stop: () => stopFn(),
+      });
+      return;
+    }
+
+    const voice =
+      this.currentInstrument === 'synth_harpsichord'
+        ? this.createHarpsichordSynthVoice(ctx, midi, velocity, ctx.currentTime)
+        : this.createPianoSynthVoice(ctx, midi, velocity, ctx.currentTime);
+    this.activeLiveVoices.set(midi, voice);
+  }
+
+  public noteOff(midi: number): void {
+    if (this.sustainDown) {
+      this.sustainedNotes.add(midi);
+      return;
+    }
+    const voice = this.activeLiveVoices.get(midi);
+    if (voice) {
+      const release = this.currentInstrument === 'synth_harpsichord' ? 0.08 : 0.22;
+      voice.stop(release);
+      this.activeLiveVoices.delete(midi);
+    }
+  }
+
+  /** Schedule a backing/preview note at an exact AudioContext timestamp. */
+  public scheduleNote(
+    midi: number,
+    startTimeSec: number,
+    durationSec: number,
+    velocity = 0.55,
+  ): void {
+    const ctx = this.ensureContext();
+    const safeStart = Math.max(ctx.currentTime, startTimeSec);
+    const safeDur = Math.max(0.05, durationSec);
+
+    const sampled = this.loadedPlayers.get(this.currentInstrument);
+    if (sampled) {
+      const stopFn = sampled.start({
+        note: midi,
+        time: safeStart,
+        duration: safeDur,
+        velocity: Math.round(Math.max(18, Math.min(127, velocity * 127))),
+      });
+      this.scheduledStops.push(() => stopFn());
+      return;
+    }
+
+    const voice =
+      this.currentInstrument === 'synth_harpsichord'
+        ? this.createHarpsichordSynthVoice(ctx, midi, velocity, safeStart, safeDur)
+        : this.createPianoSynthVoice(ctx, midi, velocity, safeStart, safeDur);
+    this.scheduledStops.push(() => voice.stop(0.03));
+  }
+
+  /** Stop all live held & sustained notes */
+  public stopLiveVoices(): void {
+    this.sustainDown = false;
+    this.sustainedNotes.clear();
+    for (const voice of this.activeLiveVoices.values()) {
+      try {
+        voice.stop(0.03);
+      } catch {
+        // ignore
+      }
+    }
+    this.activeLiveVoices.clear();
+  }
+
+  /** Cancel all scheduled backing/listen notes AND scheduled metronome clicks */
+  public stopScheduledNotes(): void {
+    for (const stop of this.scheduledStops) {
+      try {
+        stop();
+      } catch {
+        // ignore already-stopped nodes
+      }
+    }
+    this.scheduledStops = [];
+
+    // Also flush any queued/active scheduled events on every loaded smplr instrument
+    // (smplr queues future timed starts internally, so player.stop() prevents orphaned playback)
+    for (const player of this.loadedPlayers.values()) {
+      try {
+        player.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Hard-stop everything (scheduled playback, metronome, and live voices) */
+  public stopAll(): void {
+    this.stopScheduledNotes();
+    this.stopLiveVoices();
+  }
+
+  /** Crisp metronome click (tracked in scheduledStops so stopping immediately cancels future clicks) */
+  public playMetronomeClick(accent: boolean, whenSec?: number): void {
+    const ctx = this.ensureContext();
+    const t = whenSec !== undefined ? Math.max(ctx.currentTime, whenSec) : ctx.currentTime;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(accent ? 1320 : 880, t);
+    osc.frequency.exponentialRampToValueAtTime(accent ? 660 : 440, t + 0.035);
+
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(accent ? 0.28 : 0.16, t + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain ?? ctx.destination);
+
+    osc.start(t);
+    osc.stop(t + 0.055);
+
+    let canceled = false;
+    this.scheduledStops.push(() => {
+      if (canceled) return;
+      canceled = true;
+      try {
+        gain.gain.cancelScheduledValues(ctx.currentTime);
+        gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+        osc.stop(ctx.currentTime);
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // already stopped
+      }
+    });
+  }
+
+  /** Warm harmonic piano-like Web Audio synth voice */
+  private createPianoSynthVoice(
+    ctx: AudioContext,
+    midi: number,
+    velocity: number,
+    startTime: number,
+    fixedDurationSec?: number,
+  ): ActiveVoice {
+    const freq = midiToFreq(midi);
+    const outNode = this.compressor ?? ctx.destination;
+
+    const noteGain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+
+    const peakCutoff = Math.min(8000, freq * (4 + velocity * 7));
+    const sustainCutoff = Math.min(3200, freq * 2.4);
+    filter.frequency.setValueAtTime(peakCutoff, startTime);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(220, sustainCutoff), startTime + 0.35);
+    filter.Q.value = 0.8;
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'triangle';
+    osc1.frequency.setValueAtTime(freq, startTime);
+
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(freq * 2, startTime);
+
+    const osc3 = ctx.createOscillator();
+    osc3.type = 'sine';
+    osc3.frequency.setValueAtTime(freq * 3, startTime);
+
+    const g1 = ctx.createGain();
+    g1.gain.value = 0.72;
+    const g2 = ctx.createGain();
+    g2.gain.value = 0.22;
+    const g3 = ctx.createGain();
+    g3.gain.value = 0.06;
+
+    osc1.connect(g1);
+    osc2.connect(g2);
+    osc3.connect(g3);
+    g1.connect(filter);
+    g2.connect(filter);
+    g3.connect(filter);
+
+    filter.connect(noteGain);
+    noteGain.connect(outNode);
+
+    const decayTime = Math.max(1.2, 4.2 - ((midi - 36) / 60) * 2.4);
+    const peakGain = Math.min(0.45, 0.1 + velocity * 0.32);
+
+    noteGain.gain.setValueAtTime(0.0001, startTime);
+    noteGain.gain.linearRampToValueAtTime(peakGain, startTime + 0.007);
+    noteGain.gain.exponentialRampToValueAtTime(peakGain * 0.45, startTime + 0.18);
+    noteGain.gain.exponentialRampToValueAtTime(0.0008, startTime + decayTime);
+
+    osc1.start(startTime);
+    osc2.start(startTime);
+    osc3.start(startTime);
+
+    let released = false;
+
+    const scheduleRelease = (when: number, releaseSec: number, force = false) => {
+      if (released && !force) return;
+      released = true;
+      const now = Math.max(ctx.currentTime, when);
+      try {
+        noteGain.gain.cancelScheduledValues(now);
+        // If canceling a future scheduled note before it even started, silence immediately
+        if (force && ctx.currentTime < startTime) {
+          noteGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+          osc1.stop(ctx.currentTime);
+          osc2.stop(ctx.currentTime);
+          osc3.stop(ctx.currentTime);
+          noteGain.disconnect();
+          return;
+        }
+        noteGain.gain.setValueAtTime(Math.max(0.0001, noteGain.gain.value), now);
+        noteGain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+        const end = now + releaseSec + 0.03;
+        osc1.stop(end);
+        osc2.stop(end);
+        osc3.stop(end);
+      } catch {
+        // ignore already-stopped nodes
+      }
+    };
+
+    if (fixedDurationSec !== undefined) {
+      // Schedule natural note end WITHOUT locking out an early force-stop on Pause/Stop
+      const endStart = startTime + fixedDurationSec;
+      noteGain.gain.setValueAtTime(Math.max(0.0001, peakGain * 0.35), endStart);
+      noteGain.gain.exponentialRampToValueAtTime(0.0001, endStart + 0.16);
+      const naturalEnd = endStart + 0.19;
+      osc1.stop(naturalEnd);
+      osc2.stop(naturalEnd);
+      osc3.stop(naturalEnd);
+    } else {
+      const autoStopTime = startTime + decayTime + 0.2;
+      osc1.stop(autoStopTime);
+      osc2.stop(autoStopTime);
+      osc3.stop(autoStopTime);
+    }
+
+    return {
+      stop: (releaseSec = 0.18) => scheduleRelease(ctx.currentTime, releaseSec, true),
+    };
+  }
+
+  /** Crisp plucked-string Baroque Harpsichord offline synth (8' + subtle 4' register) */
+  private createHarpsichordSynthVoice(
+    ctx: AudioContext,
+    midi: number,
+    velocity: number,
+    startTime: number,
+    fixedDurationSec?: number,
+  ): ActiveVoice {
+    const freq = midiToFreq(midi);
+    const outNode = this.compressor ?? ctx.destination;
+
+    const noteGain = ctx.createGain();
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.setValueAtTime(Math.min(260, freq * 0.8), startTime);
+
+    const lowpass = ctx.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.setValueAtTime(Math.min(11500, freq * 14), startTime);
+    lowpass.frequency.exponentialRampToValueAtTime(Math.min(4800, freq * 5.2), startTime + 0.25);
+    lowpass.Q.value = 1.6;
+
+    // 8' choir (sawtooth for rich plucked harmonics) + slight detuned chorus + 4' upper octave shimmer
+    const osc8a = ctx.createOscillator();
+    osc8a.type = 'sawtooth';
+    osc8a.frequency.setValueAtTime(freq, startTime);
+
+    const osc8b = ctx.createOscillator();
+    osc8b.type = 'sawtooth';
+    osc8b.frequency.setValueAtTime(freq * 1.0018, startTime);
+
+    const osc4 = ctx.createOscillator();
+    osc4.type = 'triangle';
+    osc4.frequency.setValueAtTime(freq * 2, startTime);
+
+    const g8a = ctx.createGain();
+    g8a.gain.value = 0.45;
+    const g8b = ctx.createGain();
+    g8b.gain.value = 0.35;
+    const g4 = ctx.createGain();
+    g4.gain.value = 0.22;
+
+    osc8a.connect(g8a);
+    osc8b.connect(g8b);
+    osc4.connect(g4);
+    g8a.connect(highpass);
+    g8b.connect(highpass);
+    g4.connect(highpass);
+    highpass.connect(lowpass);
+    lowpass.connect(noteGain);
+    noteGain.connect(outNode);
+
+    const decayTime = Math.max(0.8, 2.6 - ((midi - 36) / 60) * 1.5);
+    // Harpsichords have minimal velocity sensitivity (authentic mechanical pluck)
+    const peakGain = 0.24 + velocity * 0.08;
+
+    noteGain.gain.setValueAtTime(0.0001, startTime);
+    noteGain.gain.linearRampToValueAtTime(peakGain, startTime + 0.003);
+    noteGain.gain.exponentialRampToValueAtTime(peakGain * 0.55, startTime + 0.12);
+    noteGain.gain.exponentialRampToValueAtTime(0.0008, startTime + decayTime);
+
+    osc8a.start(startTime);
+    osc8b.start(startTime);
+    osc4.start(startTime);
+
+    let released = false;
+    const scheduleRelease = (when: number, releaseSec: number, force = false) => {
+      if (released && !force) return;
+      released = true;
+      const now = Math.max(ctx.currentTime, when);
+      try {
+        noteGain.gain.cancelScheduledValues(now);
+        if (force && ctx.currentTime < startTime) {
+          noteGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+          osc8a.stop(ctx.currentTime);
+          osc8b.stop(ctx.currentTime);
+          osc4.stop(ctx.currentTime);
+          noteGain.disconnect();
+          return;
+        }
+        noteGain.gain.setValueAtTime(Math.max(0.0001, noteGain.gain.value), now);
+        noteGain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+        const end = now + releaseSec + 0.02;
+        osc8a.stop(end);
+        osc8b.stop(end);
+        osc4.stop(end);
+      } catch {
+        // ignore
+      }
+    };
+
+    if (fixedDurationSec !== undefined) {
+      const endStart = startTime + fixedDurationSec;
+      noteGain.gain.setValueAtTime(Math.max(0.0001, peakGain * 0.4), endStart);
+      noteGain.gain.exponentialRampToValueAtTime(0.0001, endStart + 0.07);
+      const naturalEnd = endStart + 0.09;
+      osc8a.stop(naturalEnd);
+      osc8b.stop(naturalEnd);
+      osc4.stop(naturalEnd);
+    } else {
+      const autoStop = startTime + decayTime + 0.15;
+      osc8a.stop(autoStop);
+      osc8b.stop(autoStop);
+      osc4.stop(autoStop);
+    }
+
+    return {
+      stop: (releaseSec = 0.08) => scheduleRelease(ctx.currentTime, releaseSec, true),
+    };
+  }
+}
+
+export const audioEngine = new PianoAudioEngine();

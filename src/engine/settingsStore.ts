@@ -1,0 +1,145 @@
+import { ColorMode, HintMode, PracticeMode } from '../types/music';
+import { INSTRUMENT_OPTIONS, SoundInstrumentId } from './audioEngine';
+
+export interface UserSettings {
+  instrumentId: SoundInstrumentId;
+  mode: PracticeMode;
+  focusLoopOnly: boolean;
+  tempoPercent: number;
+  metronomeOn: boolean;
+  countInOn: boolean;
+  backingOn: boolean;
+  autoRampOn: boolean;
+  waitPaced: boolean;
+  keyRangeKey: '61' | '76' | '88';
+  colorMode: ColorMode;
+  hintMode: HintMode;
+  hintOpacity: number;
+  showNoteLabels: boolean;
+  showKeySigMarks: boolean;
+  showAutoFingering: boolean;
+  zoom: number;
+  selectedStarterId: string;
+}
+
+export const DEFAULT_USER_SETTINGS: UserSettings = {
+  instrumentId: 'synth_piano',
+  mode: 'wait',
+  focusLoopOnly: true,
+  tempoPercent: 65,
+  metronomeOn: true,
+  countInOn: true,
+  backingOn: true,
+  autoRampOn: true,
+  waitPaced: true,
+  keyRangeKey: '61',
+  colorMode: 'hand',
+  hintMode: 'always',
+  hintOpacity: 0.75,
+  showNoteLabels: false,
+  showKeySigMarks: true,
+  showAutoFingering: true,
+  zoom: 0.95,
+  selectedStarterId: 'starter_ode_to_joy',
+};
+
+const SETTINGS_STORAGE_KEY = 'clavierlab_settings_v1';
+
+const VALID_INSTRUMENTS = new Set<string>(INSTRUMENT_OPTIONS.map((o) => o.id));
+const VALID_MODES = new Set<string>(['wait', 'rhythm', 'listen']);
+const VALID_KEY_RANGES = new Set<string>(['61', '76', '88']);
+const VALID_COLOR_MODES = new Set<string>(['hand', 'voice']);
+const VALID_HINT_MODES = new Set<string>(['always', 'fade', 'hesitation', 'off']);
+
+export function loadUserSettings(): UserSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_USER_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<UserSettings>;
+
+    return {
+      instrumentId:
+        typeof parsed.instrumentId === 'string' && VALID_INSTRUMENTS.has(parsed.instrumentId)
+          ? (parsed.instrumentId as SoundInstrumentId)
+          : DEFAULT_USER_SETTINGS.instrumentId,
+      mode:
+        typeof parsed.mode === 'string' && VALID_MODES.has(parsed.mode)
+          ? (parsed.mode as PracticeMode)
+          : DEFAULT_USER_SETTINGS.mode,
+      focusLoopOnly:
+        typeof parsed.focusLoopOnly === 'boolean'
+          ? parsed.focusLoopOnly
+          : DEFAULT_USER_SETTINGS.focusLoopOnly,
+      tempoPercent:
+        typeof parsed.tempoPercent === 'number' && parsed.tempoPercent >= 25 && parsed.tempoPercent <= 120
+          ? parsed.tempoPercent
+          : DEFAULT_USER_SETTINGS.tempoPercent,
+      metronomeOn:
+        typeof parsed.metronomeOn === 'boolean'
+          ? parsed.metronomeOn
+          : DEFAULT_USER_SETTINGS.metronomeOn,
+      countInOn:
+        typeof parsed.countInOn === 'boolean'
+          ? parsed.countInOn
+          : DEFAULT_USER_SETTINGS.countInOn,
+      backingOn:
+        typeof parsed.backingOn === 'boolean'
+          ? parsed.backingOn
+          : DEFAULT_USER_SETTINGS.backingOn,
+      autoRampOn:
+        typeof parsed.autoRampOn === 'boolean'
+          ? parsed.autoRampOn
+          : DEFAULT_USER_SETTINGS.autoRampOn,
+      waitPaced:
+        typeof parsed.waitPaced === 'boolean'
+          ? parsed.waitPaced
+          : DEFAULT_USER_SETTINGS.waitPaced,
+      keyRangeKey:
+        typeof parsed.keyRangeKey === 'string' && VALID_KEY_RANGES.has(parsed.keyRangeKey)
+          ? (parsed.keyRangeKey as '61' | '76' | '88')
+          : DEFAULT_USER_SETTINGS.keyRangeKey,
+      colorMode:
+        typeof parsed.colorMode === 'string' && VALID_COLOR_MODES.has(parsed.colorMode)
+          ? (parsed.colorMode as ColorMode)
+          : DEFAULT_USER_SETTINGS.colorMode,
+      hintMode:
+        typeof parsed.hintMode === 'string' && VALID_HINT_MODES.has(parsed.hintMode)
+          ? (parsed.hintMode as HintMode)
+          : DEFAULT_USER_SETTINGS.hintMode,
+      hintOpacity:
+        typeof parsed.hintOpacity === 'number' && parsed.hintOpacity >= 0 && parsed.hintOpacity <= 1
+          ? parsed.hintOpacity
+          : DEFAULT_USER_SETTINGS.hintOpacity,
+      showNoteLabels:
+        typeof parsed.showNoteLabels === 'boolean'
+          ? parsed.showNoteLabels
+          : DEFAULT_USER_SETTINGS.showNoteLabels,
+      showKeySigMarks:
+        typeof parsed.showKeySigMarks === 'boolean'
+          ? parsed.showKeySigMarks
+          : DEFAULT_USER_SETTINGS.showKeySigMarks,
+      showAutoFingering:
+        typeof parsed.showAutoFingering === 'boolean'
+          ? parsed.showAutoFingering
+          : DEFAULT_USER_SETTINGS.showAutoFingering,
+      zoom:
+        typeof parsed.zoom === 'number' && parsed.zoom >= 0.6 && parsed.zoom <= 1.5
+          ? parsed.zoom
+          : DEFAULT_USER_SETTINGS.zoom,
+      selectedStarterId:
+        typeof parsed.selectedStarterId === 'string' && parsed.selectedStarterId.length > 0
+          ? parsed.selectedStarterId
+          : DEFAULT_USER_SETTINGS.selectedStarterId,
+    };
+  } catch {
+    return { ...DEFAULT_USER_SETTINGS };
+  }
+}
+
+export function saveUserSettings(settings: UserSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore storage quota errors
+  }
+}
