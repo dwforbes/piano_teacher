@@ -8,9 +8,25 @@ import {
   MeasureInfo,
   NoteEvent,
   ParsedScore,
+  TempoEvent,
   VOICE_COLORS,
   VoiceInfo,
 } from '../types/music';
+
+const DYNAMICS_VELOCITY: Record<string, number> = {
+  ppp: 0.22,
+  pp: 0.32,
+  p: 0.44,
+  mp: 0.56,
+  mf: 0.68,
+  f: 0.80,
+  ff: 0.92,
+  fff: 0.98,
+  fp: 0.78,
+  sfz: 0.90,
+  sf: 0.88,
+  rfz: 0.86,
+};
 
 const STEP_TO_SEMITONE: Record<string, number> = {
   C: 0,
@@ -324,8 +340,9 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
     runningBeat += nominalDurationBeats;
   }
 
-  // Second pass: parse notes across all parts
+  // Second pass: parse notes, tempo events, and dynamics across all parts
   const rawNotes: NoteEvent[] = [];
+  const tempoEvents: TempoEvent[] = [];
   let noteCounter = 0;
 
   // Keep track of open tied notes by `${partIndex}:${staff}:${voice}:${midi}`
@@ -336,6 +353,7 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
     const partMeasures = Array.from(partEl.children).filter((c) => c.tagName === 'measure');
     let divisions = 1;
     let totalStaves = 1;
+    let currentDynamicVel = 0.68; // mf default
 
     for (let mIdx = 0; mIdx < partMeasures.length; mIdx++) {
       const mEl = partMeasures[mIdx];
@@ -349,7 +367,46 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
       for (let i = 0; i < mEl.children.length; i++) {
         const child = mEl.children[i];
 
-        if (child.tagName === 'attributes') {
+        if (child.tagName === 'direction') {
+          // Extract dynamic markings (pp..ff) and mid-measure / per-measure tempo changes
+          const dynEl = child.querySelector('direction-type > dynamics');
+          if (dynEl && dynEl.children.length > 0) {
+            const dynTag = dynEl.children[0].tagName.toLowerCase();
+            if (dynTag in DYNAMICS_VELOCITY) {
+              currentDynamicVel = DYNAMICS_VELOCITY[dynTag];
+            }
+          }
+
+          if (pIdx === 0) {
+            const soundEl = child.querySelector('sound[tempo]');
+            const perMinEl = child.querySelector('direction-type > metronome > per-minute');
+            const wordsText = child.querySelector('direction-type > words')?.textContent?.trim();
+            const parsedTempo = soundEl
+              ? parseFloat(soundEl.getAttribute('tempo') ?? '')
+              : perMinEl
+                ? parseFloat(perMinEl.textContent ?? '')
+                : NaN;
+            if (Number.isFinite(parsedTempo) && parsedTempo > 10 && parsedTempo < 400) {
+              const evBeat = mInfo.startBeat + cursorDivs / Math.max(1, divisions);
+              tempoEvents.push({
+                beat: evBeat,
+                bpm: parsedTempo,
+                measureNumber: mInfo.number,
+                label: wordsText || undefined,
+              });
+            }
+          }
+        } else if (child.tagName === 'sound' && pIdx === 0) {
+          const parsedTempo = parseFloat(child.getAttribute('tempo') ?? '');
+          if (Number.isFinite(parsedTempo) && parsedTempo > 10 && parsedTempo < 400) {
+            const evBeat = mInfo.startBeat + cursorDivs / Math.max(1, divisions);
+            tempoEvents.push({
+              beat: evBeat,
+              bpm: parsedTempo,
+              measureNumber: mInfo.number,
+            });
+          }
+        } else if (child.tagName === 'attributes') {
           const divText = getDirectChildText(child, 'divisions');
           if (divText) {
             const d = parseFloat(divText);
@@ -457,6 +514,7 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
             voiceKey,
             voiceIndex: 1, // populated below
             isTiedContinuation,
+            dynamicVelocity: currentDynamicVel,
             fingering,
           };
 
@@ -566,12 +624,25 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
     precomputedFingering: fingeringAnalysis,
   });
 
+  // Deduplicate tempoEvents at the same beat (keep last declared at that beat)
+  tempoEvents.sort((a, b) => a.beat - b.beat);
+  const dedupedTempos: TempoEvent[] = [];
+  for (const ev of tempoEvents) {
+    const prev = dedupedTempos[dedupedTempos.length - 1];
+    if (prev && Math.abs(prev.beat - ev.beat) < 1e-3) {
+      dedupedTempos[dedupedTempos.length - 1] = ev;
+    } else {
+      dedupedTempos.push(ev);
+    }
+  }
+
   return {
     id: explicitId ?? `custom_${simpleHash(xmlText)}`,
     title: workTitle,
     composer,
     xmlText,
     defaultTempoBpm,
+    tempoEvents: dedupedTempos,
     keySignature,
     difficulty,
     measures,

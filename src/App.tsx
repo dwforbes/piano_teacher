@@ -64,6 +64,7 @@ import {
   audioEngine,
 } from './engine/audioEngine';
 import { RhythmScoringSession, buildWaitModeSummary } from './engine/scoringEngine';
+import { TempoMap } from './engine/tempoMap';
 import { analyzeDifficulty } from './engine/difficultyAnalyzer';
 import {
   clearScoreProgress,
@@ -126,6 +127,7 @@ export function App() {
   const [backingOn, setBackingOn] = useState(initialSettings.backingOn);
   const [autoRampOn, setAutoRampOn] = useState(initialSettings.autoRampOn);
   const [waitPaced, setWaitPaced] = useState(initialSettings.waitPaced);
+  const [expressiveTempo, setExpressiveTempo] = useState(initialSettings.expressiveTempo);
   const [streakTarget] = useState(3);
 
   // ---- Visual & Keyboard settings ----
@@ -279,8 +281,10 @@ export function App() {
   const waitRafRef = useRef<number | null>(null);
   const rhythmSessionRef = useRef<RhythmScoringSession | null>(null);
   const loopAudioStartSecRef = useRef<number>(0);
+  const currentTimedBeatRef = useRef<number | null>(null);
+  const inCountInRef = useRef<boolean>(false);
   const rafIdRef = useRef<number | null>(null);
-  const restartLoopFnRef = useRef<((overrideTempoPercent?: number) => void) | null>(null);
+  const restartLoopFnRef = useRef<((overrideTempoPercent?: number, resumeFromBeat?: number) => void) | null>(null);
 
   // Helper to flash a MIDI key green or red briefly
   const flashKey = useCallback((midi: number, kind: 'correct' | 'wrong') => {
@@ -384,6 +388,8 @@ export function App() {
       rafIdRef.current = null;
     }
     rhythmSessionRef.current = null;
+    currentTimedBeatRef.current = null;
+    inCountInRef.current = false;
     setNoteProgress({
       progress: 0,
       phase: 'idle',
@@ -415,6 +421,7 @@ export function App() {
       backingOn,
       autoRampOn,
       waitPaced,
+      expressiveTempo,
       keyRangeKey,
       colorMode,
       hintMode,
@@ -435,6 +442,7 @@ export function App() {
     backingOn,
     autoRampOn,
     waitPaced,
+    expressiveTempo,
     keyRangeKey,
     colorMode,
     hintMode,
@@ -524,9 +532,9 @@ export function App() {
     [score.id, streakTarget],
   );
 
-  // Start a timed loop pass (for Rhythm or Listen mode)
+  // Start (or live-resync mid-bar) a timed loop pass for Rhythm or Listen mode
   const startTimedPass = useCallback(
-    (overrideTempoPercent?: number) => {
+    (overrideTempoPercent?: number, resumeFromBeat?: number) => {
       const passGen = ++playbackGenRef.current;
       const ctx = audioEngine.ensureContext();
       audioEngine.stopScheduledNotes();
@@ -542,82 +550,109 @@ export function App() {
       if (!startM || !endM) return;
 
       const tPct = overrideTempoPercent ?? tempoPercentRef.current;
-      const bpm = Math.max(20, Math.round(score.defaultTempoBpm * (tPct / 100)));
-      const secPerBeat = 60 / bpm;
-
+      const tempoScale = tPct / 100;
       const loopStartBeat = startM.startBeat;
       const loopEndBeat = endM.startBeat + endM.durationBeats;
-      const loopDurationBeats = Math.max(1, loopEndBeat - loopStartBeat);
-      const loopDurationSec = loopDurationBeats * secPerBeat;
+
+      const isResuming =
+        resumeFromBeat !== undefined &&
+        resumeFromBeat > loopStartBeat + 0.01 &&
+        resumeFromBeat < loopEndBeat - 0.05;
+      const effectiveStartBeat = isResuming ? resumeFromBeat : loopStartBeat;
+
+      const tempoMap = new TempoMap({
+        loopStartBeat,
+        defaultBpm: score.defaultTempoBpm,
+        tempoScale,
+        tempoEvents: score.tempoEvents,
+        useVariableTempo: expressiveTempo,
+      });
+
+      const bpm = Math.max(20, Math.round(tempoMap.bpmAtBeat(effectiveStartBeat)));
+      const startSecPerBeat = 60 / bpm;
+      const loopDurationSec = Math.max(0.5, tempoMap.beatToSeconds(loopEndBeat));
 
       const countInStepBeats = 4 / startM.timeSigBeatType;
-      const countInClicks = countInOn && modeRef.current === 'rhythm' ? startM.timeSigBeats : 0;
+      const countInClicks =
+        !isResuming && countInOn && modeRef.current === 'rhythm' ? startM.timeSigBeats : 0;
       const countInQuarterBeats = countInClicks * countInStepBeats;
-      const leadDelaySec = 0.1;
-      const loopAudioStartSec = ctx.currentTime + leadDelaySec + countInQuarterBeats * secPerBeat;
+      const leadDelaySec = isResuming ? 0.03 : 0.1;
+      const resumeOffsetSec = isResuming ? tempoMap.beatToSeconds(effectiveStartBeat) : 0;
+      const loopAudioStartSec =
+        ctx.currentTime + leadDelaySec + countInQuarterBeats * startSecPerBeat - resumeOffsetSec;
       loopAudioStartSecRef.current = loopAudioStartSec;
 
       // Schedule count-in metronome clicks aligned to actual time signature beat unit
       for (let b = 0; b < countInClicks; b++) {
-        const clickTime = ctx.currentTime + leadDelaySec + b * countInStepBeats * secPerBeat;
+        const clickTime = ctx.currentTime + leadDelaySec + b * countInStepBeats * startSecPerBeat;
         audioEngine.playMetronomeClick(b === 0, clickTime);
       }
 
-      // Schedule loop metronome clicks aligned to each measure's time signature (supports 3/8, 3/4, 4/4, 4/2)
+      // Schedule loop metronome clicks following the expressive TempoMap across measures
       if (metronomeOn) {
         for (const m of score.measures) {
           if (m.number < startMeasure || m.number > endMeasure) continue;
           const beatStep = 4 / m.timeSigBeatType;
           for (let b = 0; b < m.timeSigBeats; b++) {
-            const beatOffset = m.startBeat + b * beatStep - loopStartBeat;
-            if (beatOffset < -1e-4 || beatOffset >= loopDurationBeats - 1e-4) continue;
-            const clickTime = loopAudioStartSec + beatOffset * secPerBeat;
+            const absBeat = m.startBeat + b * beatStep;
+            if (absBeat < effectiveStartBeat - 0.01 || absBeat >= loopEndBeat - 1e-4) continue;
+            const clickTime = loopAudioStartSec + tempoMap.beatToSeconds(absBeat);
             audioEngine.playMetronomeClick(b === 0, clickTime);
           }
         }
       }
 
-      // Schedule playback notes:
+      // Schedule playback notes using TempoMap + expressive score dynamics (pp..ff):
       // - Listen mode: play ALL notes in loop (active louder, inactive softer)
       // - Rhythm mode: play backing (inactive hand/voice) notes if backingOn
+      const scheduleNoteWithDynamics = (n: NoteEvent, gainScale: number) => {
+        if (n.startBeat < effectiveStartBeat - 0.01) return;
+        const t = loopAudioStartSec + tempoMap.beatToSeconds(n.startBeat);
+        const endT =
+          loopAudioStartSec + tempoMap.beatToSeconds(n.startBeat + n.soundingDurationBeats);
+        const dur = Math.max(0.08, (endT - t) * 0.94);
+        const vel = Math.min(0.98, Math.max(0.18, (n.dynamicVelocity ?? 0.68) * gainScale));
+        audioEngine.scheduleNote(n.midi, t, dur, vel);
+      };
+
       if (modeRef.current === 'listen') {
         for (const n of loopNotesActive) {
-          const t = loopAudioStartSec + (n.startBeat - loopStartBeat) * secPerBeat;
-          const dur = Math.max(0.08, n.soundingDurationBeats * secPerBeat * 0.94);
-          audioEngine.scheduleNote(n.midi, t, dur, 0.72);
+          scheduleNoteWithDynamics(n, 1.0);
         }
         if (backingOnRef.current) {
           for (const n of loopNotesBacking) {
-            const t = loopAudioStartSec + (n.startBeat - loopStartBeat) * secPerBeat;
-            const dur = Math.max(0.08, n.soundingDurationBeats * secPerBeat * 0.94);
-            audioEngine.scheduleNote(n.midi, t, dur, 0.42);
+            scheduleNoteWithDynamics(n, 0.65);
           }
         }
       } else if (modeRef.current === 'rhythm' && backingOnRef.current) {
         for (const n of loopNotesBacking) {
-          const t = loopAudioStartSec + (n.startBeat - loopStartBeat) * secPerBeat;
-          const dur = Math.max(0.08, n.soundingDurationBeats * secPerBeat * 0.94);
-          audioEngine.scheduleNote(n.midi, t, dur, 0.48);
+          scheduleNoteWithDynamics(n, 0.72);
         }
       }
 
-      // Initialize rhythm scoring session
+      // Initialize rhythm scoring session with variable TempoMap support
       if (modeRef.current === 'rhythm') {
+        const remainingNotes = isResuming
+          ? loopNotesActive.filter((n) => n.startBeat >= effectiveStartBeat - 0.01)
+          : loopNotesActive;
         rhythmSessionRef.current = new RhythmScoringSession({
-          notes: loopNotesActive,
+          notes: remainingNotes,
           loopStartBeat,
           bpm,
           tempoPercent: tPct,
           startMeasure,
           endMeasure,
+          beatToSeconds: (beat) => tempoMap.beatToSeconds(beat),
         });
       } else {
         rhythmSessionRef.current = null;
       }
 
-      setCursorPos({ measure: startMeasure, beat: 0 });
-      setCurrentSliceIdx(0);
-      sliceIdxRef.current = 0;
+      if (!isResuming) {
+        setCursorPos({ measure: startMeasure, beat: 0 });
+        setCurrentSliceIdx(0);
+        sliceIdxRef.current = 0;
+      }
 
       const tick = () => {
         if (!isPlayingRef.current || passGen !== playbackGenRef.current) return;
@@ -625,7 +660,9 @@ export function App() {
         const elapsedSec = nowSec - loopAudioStartSec;
 
         if (elapsedSec < 0) {
-          const clicksRemaining = Math.ceil(-elapsedSec / (countInStepBeats * secPerBeat));
+          inCountInRef.current = true;
+          currentTimedBeatRef.current = loopStartBeat;
+          const clicksRemaining = Math.ceil(-elapsedSec / (countInStepBeats * startSecPerBeat));
           setCountInDisplay(clicksRemaining);
           setNoteProgress({
             progress: 0,
@@ -638,8 +675,10 @@ export function App() {
           return;
         }
 
+        inCountInRef.current = false;
         setCountInDisplay(null);
-        const currentBeat = loopStartBeat + elapsedSec / secPerBeat;
+        const currentBeat = tempoMap.secondsToBeat(elapsedSec);
+        currentTimedBeatRef.current = currentBeat;
 
         // Locate measure and beatInMeasure for OSMD cursor
         let curMeasure = startM;
@@ -725,6 +764,7 @@ export function App() {
       loopNotesActive,
       loopNotesBacking,
       handleLoopComplete,
+      expressiveTempo,
     ],
   );
 
@@ -765,6 +805,18 @@ export function App() {
       startTimedPass();
     }
   }, [resetWaitCounters, startTimedPass]);
+
+  // Live-resync Listen / Rhythm playback IN PLACE whenever Tempo %, Metronome,
+  // Backing Voices, or Expressive Tempo changes while playing!
+  useEffect(() => {
+    if (!isPlayingRef.current || modeRef.current === 'wait' || inCountInRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (!isPlayingRef.current || modeRef.current === 'wait' || inCountInRef.current) return;
+      const beatNow = currentTimedBeatRef.current ?? undefined;
+      restartLoopFnRef.current?.(tempoPercentRef.current, beatNow);
+    }, 55);
+    return () => window.clearTimeout(timer);
+  }, [tempoPercent, metronomeOn, backingOn, expressiveTempo]);
 
   // Stop if loop range, mode, or active voice filters change while playing
   useEffect(() => {
@@ -1733,6 +1785,16 @@ export function App() {
               title="Paced Beats: glide smoothly through each note's beat duration after playing it (still lets you play the next note early!). Turn off for instant snap."
             >
               {waitPaced ? 'Paced Beats' : 'Instant Step'}
+            </button>
+          )}
+          {score.tempoEvents.length > 1 && (
+            <button
+              type="button"
+              className={`btn btn-pill ${expressiveTempo ? 'active' : ''}`}
+              onClick={() => setExpressiveTempo((v) => !v)}
+              title="Follow mid-piece tempo markings (e.g. stretto, rit., a tempo) or lock to strict constant metronome"
+            >
+              {expressiveTempo ? 'Expressive Tempo' : 'Strict Tempo'}
             </button>
           )}
           <button

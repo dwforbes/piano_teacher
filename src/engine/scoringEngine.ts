@@ -54,6 +54,8 @@ export class RhythmScoringSession {
     tempoPercent: number;
     startMeasure: number;
     endMeasure: number;
+    /** Optional beat -> seconds converter for pieces with mid-piece tempo changes */
+    beatToSeconds?: (beat: number) => number;
   }) {
     const msPerBeat = 60000 / params.bpm;
     this.window = getTimingWindow(params.tempoPercent);
@@ -66,7 +68,9 @@ export class RhythmScoringSession {
       .filter((n) => !n.isTiedContinuation)
       .map((note) => ({
         note,
-        expectedTimeMs: (note.startBeat - params.loopStartBeat) * msPerBeat,
+        expectedTimeMs: params.beatToSeconds
+          ? params.beatToSeconds(note.startBeat) * 1000
+          : (note.startBeat - params.loopStartBeat) * msPerBeat,
         matched: false,
       }));
   }

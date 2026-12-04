@@ -2,6 +2,13 @@ import type { DifficultyReport } from '../engine/difficultyAnalyzer';
 
 export type Hand = 'RH' | 'LH';
 
+export interface TempoEvent {
+  beat: number; // quarter-note beat offset from start of piece
+  bpm: number; // quarter-note BPM
+  measureNumber: number;
+  label?: string;
+}
+
 export interface NoteEvent {
   id: string;
   measureIndex: number; // 0-based sequential measure index (matches OSMD)
@@ -22,6 +29,8 @@ export interface NoteEvent {
   voiceKey: string; // canonical key e.g. "p0:v1"
   voiceIndex: number; // 1-based normalized voice index (1 = highest voice)
   isTiedContinuation: boolean;
+  /** Expressive playback velocity (0.2..1.0) derived from score dynamics (pp..ff) */
+  dynamicVelocity?: number;
   /** Explicit score-authored fingering from MusicXML (if present) */
   fingering?: string;
   /** Ergonomic auto-computed piano fingering fallback */
@@ -64,6 +73,8 @@ export interface ParsedScore {
   composer: string;
   xmlText: string;
   defaultTempoBpm: number;
+  /** Piecewise tempo map parsed from per-measure / mid-measure <sound tempo> & metronome markings */
+  tempoEvents: TempoEvent[];
   keySignature: KeySignatureInfo;
   difficulty: DifficultyReport;
   measures: MeasureInfo[];

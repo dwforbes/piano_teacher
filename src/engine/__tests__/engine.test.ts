@@ -7,6 +7,7 @@ import {
   isNoteBoundToAction,
   matchMidiActions,
 } from '../midiBindings';
+import { TempoMap } from '../tempoMap';
 import {
   RhythmScoringSession,
   buildWaitModeSummary,
@@ -296,5 +297,40 @@ describe('midiBindings (Alesis QX61 transport & MIDI Learn)', () => {
     // Ch10 Note 36 (pad) is consumed as a control; Ch1 Note 36 (C2 piano key) is NOT!
     expect(isNoteBoundToAction(10, 36, bindings)).toBe(true);
     expect(isNoteBoundToAction(1, 36, bindings)).toBe(false);
+  });
+});
+
+describe('TempoMap (variable expressive tempo & strict mode)', () => {
+  it('integrates piecewise tempo changes and inverts secondsToBeat accurately', () => {
+    // 4 beats at 60 BPM (4.0s) followed by 4 beats at 120 BPM (2.0s) => 6.0s total
+    const tm = new TempoMap({
+      loopStartBeat: 0,
+      defaultBpm: 60,
+      tempoScale: 1.0,
+      useVariableTempo: true,
+      tempoEvents: [
+        { beat: 0, bpm: 60, measureNumber: 1, label: 'Largo' },
+        { beat: 4, bpm: 120, measureNumber: 2, label: 'stretto' },
+      ],
+    });
+
+    expect(tm.hasTempoChanges()).toBe(true);
+    expect(tm.beatToSeconds(4)).toBeCloseTo(4.0, 4);
+    expect(tm.beatToSeconds(8)).toBeCloseTo(6.0, 4);
+    expect(tm.secondsToBeat(5.0)).toBeCloseTo(6.0, 4);
+
+    // Strict mode ignores mid-piece tempo changes (8 beats @ 60 BPM = 8.0s)
+    const strict = new TempoMap({
+      loopStartBeat: 0,
+      defaultBpm: 60,
+      tempoScale: 1.0,
+      useVariableTempo: false,
+      tempoEvents: [
+        { beat: 0, bpm: 60, measureNumber: 1 },
+        { beat: 4, bpm: 120, measureNumber: 2 },
+      ],
+    });
+    expect(strict.hasTempoChanges()).toBe(false);
+    expect(strict.beatToSeconds(8)).toBeCloseTo(8.0, 4);
   });
 });

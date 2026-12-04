@@ -11,6 +11,7 @@ export interface UserSettings {
   backingOn: boolean;
   autoRampOn: boolean;
   waitPaced: boolean;
+  expressiveTempo: boolean;
   keyRangeKey: '61' | '76' | '88';
   colorMode: ColorMode;
   hintMode: HintMode;
@@ -32,6 +33,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   backingOn: true,
   autoRampOn: true,
   waitPaced: true,
+  expressiveTempo: true,
   keyRangeKey: '61',
   colorMode: 'hand',
   hintMode: 'always',
@@ -94,6 +96,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.waitPaced === 'boolean'
           ? parsed.waitPaced
           : DEFAULT_USER_SETTINGS.waitPaced,
+      expressiveTempo:
+        typeof parsed.expressiveTempo === 'boolean'
+          ? parsed.expressiveTempo
+          : DEFAULT_USER_SETTINGS.expressiveTempo,
       keyRangeKey:
         typeof parsed.keyRangeKey === 'string' && VALID_KEY_RANGES.has(parsed.keyRangeKey)
           ? (parsed.keyRangeKey as '61' | '76' | '88')
