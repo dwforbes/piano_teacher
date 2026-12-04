@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#172544"/>
+      <stop offset="100%" stop-color="#0b0f19"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded midnight studio tile -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="2"/>
+
+  <!-- White piano keys -->
+  <rect x="9" y="29" width="10.5" height="25" rx="2.5" fill="#f8fafc"/>
+  <rect x="20.8" y="29" width="10.5" height="25" rx="2.5" fill="#38bdf8"/>
+  <rect x="32.6" y="29" width="10.5" height="25" rx="2.5" fill="#f8fafc"/>
+  <rect x="44.4" y="29" width="10.5" height="25" rx="2.5" fill="#a78bfa"/>
+
+  <!-- Black piano keys -->
+  <rect x="16.5" y="29" width="6.5" height="15" rx="2" fill="#0f172a"/>
+  <rect x="28.5" y="29" width="6.5" height="15" rx="2" fill="#0f172a"/>
+  <rect x="40.5" y="29" width="6.5" height="15" rx="2" fill="#0f172a"/>
+
+  <!-- Playful golden beamed eighth notes floating above keys -->
+  <path d="M25 22V12l16-3v10" fill="none" stroke="url(#gold)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="22.5" cy="22.5" rx="4" ry="2.8" transform="rotate(-18 22.5 22.5)" fill="url(#gold)"/>
+  <ellipse cx="38.5" cy="19.5" rx="4" ry="2.8" transform="rotate(-18 38.5 19.5)" fill="url(#gold)"/>
+
+  <!-- Sparkle stars -->
+  <circle cx="51" cy="13" r="1.8" fill="#38bdf8"/>
+  <circle cx="13" cy="16" r="1.4" fill="#a78bfa"/>
+</svg>

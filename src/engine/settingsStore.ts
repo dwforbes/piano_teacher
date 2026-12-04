@@ -19,6 +19,7 @@ export interface UserSettings {
   showNoteLabels: boolean;
   showKeySigMarks: boolean;
   showAutoFingering: boolean;
+  showScoreFingerings: boolean;
   zoom: number;
   selectedStarterId: string;
 }
@@ -41,6 +42,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   showNoteLabels: false,
   showKeySigMarks: true,
   showAutoFingering: true,
+  showScoreFingerings: true,
   zoom: 0.95,
   selectedStarterId: 'starter_ode_to_joy',
 };
@@ -128,6 +130,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.showAutoFingering === 'boolean'
           ? parsed.showAutoFingering
           : DEFAULT_USER_SETTINGS.showAutoFingering,
+      showScoreFingerings:
+        typeof parsed.showScoreFingerings === 'boolean'
+          ? parsed.showScoreFingerings
+          : DEFAULT_USER_SETTINGS.showScoreFingerings,
       zoom:
         typeof parsed.zoom === 'number' && parsed.zoom >= 0.6 && parsed.zoom <= 1.5
           ? parsed.zoom

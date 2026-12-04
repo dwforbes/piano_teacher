@@ -654,6 +654,119 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
 }
 
 /**
+ * Produces a display-ready MusicXML string with fingerings injected (or stripped)
+ * on every pitched, non-tied-continuation note, placed cleanly above each staff
+ * so OSMD stacks chord fingerings vertically above each clef.
+ */
+export function buildSheetXmlWithFingerings(
+  xmlText: string,
+  notes: NoteEvent[],
+  options: { showOnScore: boolean; includeAuto: boolean },
+): string {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlText, 'application/xml');
+  if (doc.querySelector('parsererror')) return xmlText;
+
+  // Build fast lookup by (partIndex, measureIndex, staff, voice, beatKey, midi) -> finger
+  const fingerLookup = new Map<string, string>();
+  if (options.showOnScore) {
+    for (const n of notes) {
+      if (n.isTiedContinuation) continue;
+      const finger = n.fingering ?? (options.includeAuto ? n.autoFingering : undefined);
+      if (!finger) continue;
+      const beatKey = Math.round(n.beatInMeasure * 24);
+      const voicePart = n.voiceKey.includes(':v') ? n.voiceKey.split(':v')[1] : '1';
+      const key = `${n.partIndex}:${n.measureIndex}:${n.staff}:${voicePart}:${beatKey}:${n.midi}`;
+      if (!fingerLookup.has(key)) {
+        fingerLookup.set(key, finger);
+      }
+    }
+  }
+
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part'));
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const partMeasures = Array.from(parts[pIdx].children).filter((c) => c.tagName === 'measure');
+    let divisions = 1;
+
+    for (let mIdx = 0; mIdx < partMeasures.length; mIdx++) {
+      const mEl = partMeasures[mIdx];
+      let cursorDivs = 0;
+      let lastNonChordStartDivs = 0;
+
+      for (let i = 0; i < mEl.children.length; i++) {
+        const child = mEl.children[i];
+        if (child.tagName === 'attributes') {
+          const divText = getDirectChildText(child, 'divisions');
+          if (divText) {
+            const d = parseFloat(divText);
+            if (Number.isFinite(d) && d > 0) divisions = d;
+          }
+        } else if (child.tagName === 'backup') {
+          const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          cursorDivs = Math.max(0, cursorDivs - dur);
+          lastNonChordStartDivs = cursorDivs;
+        } else if (child.tagName === 'forward') {
+          const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          cursorDivs += dur;
+          lastNonChordStartDivs = cursorDivs;
+        } else if (child.tagName === 'note') {
+          if (getDirectChild(child, 'grace')) continue;
+
+          const isChord = Boolean(getDirectChild(child, 'chord'));
+          const isRest = Boolean(getDirectChild(child, 'rest'));
+          const durDivs = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          const noteStartDivs = isChord ? lastNonChordStartDivs : cursorDivs;
+          if (!isChord) {
+            lastNonChordStartDivs = cursorDivs;
+            cursorDivs += durDivs;
+          }
+
+          // Strip any existing <fingering> elements first so toggle OFF hides them cleanly
+          const existingFings = Array.from(child.querySelectorAll('notations > technical > fingering'));
+          for (const ef of existingFings) {
+            ef.parentElement?.removeChild(ef);
+          }
+
+          if (!options.showOnScore || isRest) continue;
+
+          const pitchEl = getDirectChild(child, 'pitch');
+          if (!pitchEl) continue;
+
+          const step = getDirectChildText(pitchEl, 'step') ?? 'C';
+          const alter = parseInt(getDirectChildText(pitchEl, 'alter') ?? '0', 10) || 0;
+          const octave = parseInt(getDirectChildText(pitchEl, 'octave') ?? '4', 10);
+          const midi = pitchToMidi(step, alter, octave);
+          const staff = parseInt(getDirectChildText(child, 'staff') ?? '1', 10) || 1;
+          const voiceRaw = getDirectChildText(child, 'voice') ?? '1';
+          const beatKey = Math.round((noteStartDivs / divisions) * 24);
+
+          const key = `${pIdx}:${mIdx}:${staff}:${voiceRaw}:${beatKey}:${midi}`;
+          const finger = fingerLookup.get(key);
+          if (!finger) continue;
+
+          let notations = getDirectChild(child, 'notations');
+          if (!notations) {
+            notations = doc.createElement('notations');
+            child.appendChild(notations);
+          }
+          let technical = getDirectChild(notations, 'technical');
+          if (!technical) {
+            technical = doc.createElement('technical');
+            notations.appendChild(technical);
+          }
+          const fingEl = doc.createElement('fingering');
+          fingEl.setAttribute('placement', 'above');
+          fingEl.textContent = finger;
+          technical.appendChild(fingEl);
+        }
+      }
+    }
+  }
+
+  return new XMLSerializer().serializeToString(doc);
+}
+
+/**
  * Builds ordered ChordSlices for a selected measure range and active voice/hand filters.
  * Tied continuations are excluded from required attack slices.
  */

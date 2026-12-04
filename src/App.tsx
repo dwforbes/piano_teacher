@@ -36,6 +36,7 @@ import {
 } from './types/music';
 import {
   buildChordSlices,
+  buildSheetXmlWithFingerings,
   extractMusicXmlFromFile,
   midiToPitchName,
   parseMusicXml,
@@ -138,6 +139,7 @@ export function App() {
   const [showNoteLabels, setShowNoteLabels] = useState(initialSettings.showNoteLabels);
   const [showKeySigMarks, setShowKeySigMarks] = useState(initialSettings.showKeySigMarks);
   const [showAutoFingering, setShowAutoFingering] = useState(initialSettings.showAutoFingering);
+  const [showScoreFingerings, setShowScoreFingerings] = useState(initialSettings.showScoreFingerings);
   const [showDifficultyDetails, setShowDifficultyDetails] = useState(false);
   const [zoom, setZoom] = useState(initialSettings.zoom);
 
@@ -212,6 +214,16 @@ export function App() {
           (!activeHands[n.hand] || !activeVoiceKeys.has(n.voiceKey)),
       ),
     [score, startMeasure, endMeasure, activeHands, activeVoiceKeys],
+  );
+
+  // Build display MusicXML with fingerings injected/stripped above each clef for OSMD
+  const sheetXml = useMemo(
+    () =>
+      buildSheetXmlWithFingerings(score.xmlText, score.notes, {
+        showOnScore: showScoreFingerings,
+        includeAuto: showAutoFingering,
+      }),
+    [score.xmlText, score.notes, showScoreFingerings, showAutoFingering],
   );
 
   // Live practice-adjusted difficulty (reflects your current loop, tempo %, and active hands/voices!)
@@ -429,6 +441,7 @@ export function App() {
       showNoteLabels,
       showKeySigMarks,
       showAutoFingering,
+      showScoreFingerings,
       zoom,
       selectedStarterId: selectedStarterId === 'custom' ? initialSettings.selectedStarterId : selectedStarterId,
     });
@@ -450,6 +463,7 @@ export function App() {
     showNoteLabels,
     showKeySigMarks,
     showAutoFingering,
+    showScoreFingerings,
     zoom,
     selectedStarterId,
     initialSettings.selectedStarterId,
@@ -1935,9 +1949,17 @@ export function App() {
             type="button"
             className={`chip ${showAutoFingering ? 'active' : ''}`}
             onClick={() => setShowAutoFingering((v) => !v)}
-            title="Automatically suggest ergonomic RH/LH fingerings for pieces without written fingerings (like Ricercar a 6 & uploaded MusicXML)"
+            title="Automatically compute ergonomic RH/LH fingerings for pieces without written fingerings"
           >
             Auto-Finger
+          </button>
+          <button
+            type="button"
+            className={`chip ${showScoreFingerings ? 'active' : ''}`}
+            onClick={() => setShowScoreFingerings((v) => !v)}
+            title="Show finger numbers above each staff/clef on the sheet music (blue = RH, violet = LH, stacked for chords)"
+          >
+            Score Fingers
           </button>
 
           <button
@@ -2135,10 +2157,11 @@ export function App() {
       {/* Main Sheet Music Workspace */}
       <main className="sheet-stage">
         <SheetMusicViewer
-          xmlText={score.xmlText}
+          xmlText={sheetXml}
           startMeasure={startMeasure}
           endMeasure={endMeasure}
           focusLoopOnly={focusLoopOnly}
+          showScoreFingerings={showScoreFingerings}
           zoom={zoom}
           cursorMeasureNumber={cursorPos.measure}
           cursorBeatInMeasure={cursorPos.beat}

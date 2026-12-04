@@ -1,15 +1,104 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 
+const SCORE_RH_FINGER_COLOR = '#0284c7'; // Crisp sky-blue on white paper (matches RH)
+const SCORE_LH_FINGER_COLOR = '#7c3aed'; // Crisp violet on white paper (matches LH)
+const PLACEMENT_ABOVE = 0; // OSMD PlacementEnum.Above
+
 interface SheetMusicViewerProps {
   xmlText: string;
   startMeasure: number;
   endMeasure: number;
   focusLoopOnly: boolean;
+  showScoreFingerings: boolean;
   zoom: number;
   cursorMeasureNumber: number | null;
   cursorBeatInMeasure: number;
   isPlaying: boolean;
+}
+
+function styleFingerSvgNode(node: SVGElement | null | undefined, color: string): void {
+  if (!node) return;
+  if (node.tagName.toLowerCase() === 'text') {
+    node.setAttribute('fill', color);
+    node.setAttribute('stroke', 'none');
+    node.style.fontWeight = '700';
+  }
+  const textNodes = node.querySelectorAll('text');
+  textNodes.forEach((txt) => {
+    txt.setAttribute('fill', color);
+    txt.setAttribute('stroke', 'none');
+    txt.style.fontWeight = '700';
+  });
+}
+
+/**
+ * Colors OSMD-engraved fingering digits ('1'..'5') by hand (RH sky-blue, LH violet)
+ * using OSMD's own MeasureList staff mapping and FingeringEntries SVG nodes.
+ */
+function colorizeSheetFingerings(osmd: OpenSheetMusicDisplay): void {
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        staffEntries?: Array<{
+          FingeringEntries?: Array<{
+            SVGNode?: SVGElement | null;
+            Label?: { colorDefault?: string };
+          }>;
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return;
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow)) continue;
+    const totalStaves = measureRow.length;
+    for (let staffIdx = 0; staffIdx < totalStaves; staffIdx++) {
+      const isRh = totalStaves <= 1 ? true : staffIdx < Math.ceil(totalStaves / 2);
+      const color = isRh ? SCORE_RH_FINGER_COLOR : SCORE_LH_FINGER_COLOR;
+      const gMeasure = measureRow[staffIdx];
+      if (!gMeasure?.staffEntries) continue;
+
+      for (const se of gMeasure.staffEntries) {
+        // Primary path: OSMD's SkyLine-stacked above-staff FingeringEntries (GraphicalLabel)
+        if (Array.isArray(se?.FingeringEntries)) {
+          for (const fe of se.FingeringEntries) {
+            if (fe?.Label) {
+              fe.Label.colorDefault = color;
+            }
+            styleFingerSvgNode(fe?.SVGNode, color);
+          }
+        }
+
+        // Secondary path: any VexFlow note-level fingering modifiers (e.g. grace notes)
+        if (!se?.graphicalVoiceEntries) continue;
+        for (const gve of se.graphicalVoiceEntries) {
+          const noteEl =
+            gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+          if (!noteEl) continue;
+
+          const textNodes = noteEl.querySelectorAll('text');
+          textNodes.forEach((txt) => {
+            const val = txt.textContent?.trim() ?? '';
+            if (/^[1-5]$/.test(val)) {
+              txt.setAttribute('fill', color);
+              txt.setAttribute('stroke', 'none');
+              txt.style.fontWeight = '700';
+            }
+          });
+        }
+      }
+    }
+  }
 }
 
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
@@ -17,6 +106,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   startMeasure,
   endMeasure,
   focusLoopOnly,
+  showScoreFingerings,
   zoom,
   cursorMeasureNumber,
   cursorBeatInMeasure,
@@ -54,6 +144,8 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       drawMeasureNumbers: true,
       drawMeasureNumbersOnlyAtSystemStart: false,
       drawPartNames: true,
+      drawFingerings: showScoreFingerings,
+      fingeringPosition: 'above',
       followCursor: !focusLoopOnly,
       disableCursor: false,
       drawFromMeasureNumber: focusLoopOnly ? startMeasure : 1,
@@ -74,7 +166,25 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       try {
         await osmd.load(xmlText);
         if (cancelled) return;
+        // Place all fingerings cleanly above each clef/staff, stacked vertically for chords
+        osmd.EngravingRules.RenderFingerings = showScoreFingerings;
+        osmd.EngravingRules.FingeringPosition = PLACEMENT_ABOVE;
+        osmd.EngravingRules.FingeringPositionFromXML = false;
+        osmd.EngravingRules.FingeringInsideStafflines = false;
+        osmd.EngravingRules.FingeringTextSize = 1.55;
+        osmd.EngravingRules.FingeringOffsetY = 0.15;
+        osmd.EngravingRules.FingeringPaddingY = -0.1;
         osmd.zoom = zoom;
+
+        // Preserve hand coloring across autoResize re-renders as well as initial render
+        const baseRender = osmd.render.bind(osmd);
+        osmd.render = () => {
+          baseRender();
+          if (showScoreFingerings) {
+            colorizeSheetFingerings(osmd);
+          }
+        };
+
         osmd.render();
         if (cancelled) return;
         if (osmd.cursor) {
@@ -113,8 +223,16 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     return () => {
       cancelled = true;
       isReadyRef.current = false;
+      osmd.AutoResizeEnabled = false;
     };
-  }, [xmlText, zoom, focusLoopOnly, focusLoopOnly ? startMeasure : 0, focusLoopOnly ? endMeasure : 0]);
+  }, [
+    xmlText,
+    zoom,
+    showScoreFingerings,
+    focusLoopOnly,
+    focusLoopOnly ? startMeasure : 0,
+    focusLoopOnly ? endMeasure : 0,
+  ]);
 
   // Synchronize OSMD cursor to the EXACT currently playing position (FLOOR <= target beat)
   useEffect(() => {
