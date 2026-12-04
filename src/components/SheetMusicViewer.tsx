@@ -1,9 +1,76 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
+import {
+  Hand,
+  HandFilter,
+  SheetNoteMark,
+  SheetNoteStatus,
+  SheetPhantomNote,
+} from '../types/music';
 
 const SCORE_RH_FINGER_COLOR = '#0284c7'; // Crisp sky-blue on white paper (matches RH)
 const SCORE_LH_FINGER_COLOR = '#7c3aed'; // Crisp violet on white paper (matches LH)
 const PLACEMENT_ABOVE = 0; // OSMD PlacementEnum.Above
+
+const NOTE_STATUS_COLORS: Record<SheetNoteStatus, string> = {
+  correct: '#16a34a', // Crisp emerald green (played cleanly)
+  warn: '#d97706', // Warm amber (early / late)
+  wrong: '#dc2626', // Crimson red (misplayed / missed)
+};
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const SHARP_ORDER_LETTERS = [3, 0, 4, 1, 5, 2, 6]; // F C G D A E B
+const FLAT_ORDER_LETTERS = [6, 2, 5, 1, 4, 0, 3]; // B E A D G C F
+const LETTER_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+
+// Pitch class -> [letterIndex (0=C..6=B), alter (-1, 0, +1)]
+const SHARP_SPELLING: Array<[number, number]> = [
+  [0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [3, 0],
+  [3, 1], [4, 0], [4, 1], [5, 0], [5, 1], [6, 0],
+];
+const FLAT_SPELLING: Array<[number, number]> = [
+  [0, 0], [1, -1], [1, 0], [2, -1], [2, 0], [3, 0],
+  [4, -1], [4, 0], [5, -1], [5, 0], [6, -1], [6, 0],
+];
+
+/**
+ * Converts a played MIDI pitch into exact staff line coordinate (0 = top line, 4 = bottom line),
+ * key-signature-aware accidental symbol ('♯', '♭', '♮', or ''), and short readable pitch label.
+ */
+function midiToStaffDisplay(
+  midi: number,
+  keyFifths: number,
+  clef: 'treble' | 'bass',
+): { line: number; accidental: string; label: string } {
+  const pc = ((midi % 12) + 12) % 12;
+  const octave = Math.floor(midi / 12) - 1;
+  const [letterIdx, alter] = keyFifths < 0 ? FLAT_SPELLING[pc] : SHARP_SPELLING[pc];
+
+  // Key signature default alteration for this diatonic letter
+  let keyAlter = 0;
+  if (keyFifths > 0) {
+    for (let i = 0; i < Math.min(7, keyFifths); i++) {
+      if (SHARP_ORDER_LETTERS[i] === letterIdx) keyAlter = 1;
+    }
+  } else if (keyFifths < 0) {
+    for (let i = 0; i < Math.min(7, -keyFifths); i++) {
+      if (FLAT_ORDER_LETTERS[i] === letterIdx) keyAlter = -1;
+    }
+  }
+
+  let accidental = '';
+  if (alter !== keyAlter) {
+    accidental = alter === 1 ? '♯' : alter === -1 ? '♭' : '♮';
+  }
+
+  const diatonic = octave * 7 + letterIdx;
+  const topLineDiatonic = clef === 'bass' ? 26 : 38; // A3=26 (bass), F5=38 (treble)
+  const line = (topLineDiatonic - diatonic) / 2;
+
+  const accText = alter === 1 ? '♯' : alter === -1 ? '♭' : accidental === '♮' ? '♮' : '';
+  const label = `${LETTER_NAMES[letterIdx]}${accText}`;
+  return { line, accidental, label };
+}
 
 interface SheetMusicViewerProps {
   xmlText: string;
@@ -11,6 +78,10 @@ interface SheetMusicViewerProps {
   endMeasure: number;
   focusLoopOnly: boolean;
   showScoreFingerings: boolean;
+  handFilter: HandFilter;
+  keyFifths: number;
+  noteMarks: SheetNoteMark[];
+  phantomNotes: SheetPhantomNote[];
   zoom: number;
   cursorMeasureNumber: number | null;
   cursorBeatInMeasure: number;
@@ -36,7 +107,7 @@ function styleFingerSvgNode(node: SVGElement | null | undefined, color: string):
  * Colors OSMD-engraved fingering digits ('1'..'5') by hand (RH sky-blue, LH violet)
  * using OSMD's own MeasureList staff mapping and FingeringEntries SVG nodes.
  */
-function colorizeSheetFingerings(osmd: OpenSheetMusicDisplay): void {
+function colorizeSheetFingerings(osmd: OpenSheetMusicDisplay, handFilter: HandFilter): void {
   const graphic = osmd.GraphicSheet as unknown as {
     MeasureList?: Array<
       Array<{
@@ -63,7 +134,14 @@ function colorizeSheetFingerings(osmd: OpenSheetMusicDisplay): void {
     if (!Array.isArray(measureRow)) continue;
     const totalStaves = measureRow.length;
     for (let staffIdx = 0; staffIdx < totalStaves; staffIdx++) {
-      const isRh = totalStaves <= 1 ? true : staffIdx < Math.ceil(totalStaves / 2);
+      const isRh =
+        handFilter === 'RH'
+          ? true
+          : handFilter === 'LH'
+            ? false
+            : totalStaves <= 1
+              ? true
+              : staffIdx < Math.ceil(totalStaves / 2);
       const color = isRh ? SCORE_RH_FINGER_COLOR : SCORE_LH_FINGER_COLOR;
       const gMeasure = measureRow[staffIdx];
       if (!gMeasure?.staffEntries) continue;
@@ -101,12 +179,350 @@ function colorizeSheetFingerings(osmd: OpenSheetMusicDisplay): void {
   }
 }
 
+function colorizeNoteheadGroup(headEl: Element, color: string, marked: boolean): void {
+  const paths = headEl.querySelectorAll('path');
+  paths.forEach((p) => {
+    p.setAttribute('fill', color);
+    p.setAttribute('stroke', color);
+  });
+  if (marked) {
+    headEl.setAttribute('data-clavier-mark', '1');
+  } else {
+    headEl.removeAttribute('data-clavier-mark');
+  }
+}
+
+/**
+ * Live zero-flicker SVG overlay on OSMD's rendered sheet music:
+ * 1. Colors individual noteheads by accuracy (green = clean, amber = timing, red = misplayed/missed).
+ * 2. Draws crimson ghost/phantom noteheads (with ledger lines, key-aware accidentals, and pitch labels)
+ *    right onto the staff showing what pitch was actually played instead.
+ */
+function applyNoteFeedbackOverlay(
+  osmd: OpenSheetMusicDisplay,
+  container: HTMLDivElement | null,
+  noteMarks: SheetNoteMark[],
+  phantomNotes: SheetPhantomNote[],
+  handFilter: HandFilter,
+  keyFifths: number,
+): void {
+  if (!container) return;
+
+  // Remove any previous phantom note layers
+  container.querySelectorAll('.clavier-phantom-layer').forEach((el) => el.remove());
+
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        parentSourceMeasure?: { Duration?: { RealValue?: number } };
+        getVFStave?: () => {
+          getYForLine?: (line: number) => number;
+          getNoteStartX?: () => number;
+          getNoteEndX?: () => number;
+        };
+        staffEntries?: Array<{
+          relInMeasureTimestamp?: { RealValue?: number };
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+            notes?: Array<{
+              vfnote?: [
+                {
+                  getSVGElement?: () => SVGElement | null;
+                  attrs?: { el?: SVGElement | null };
+                },
+                number,
+              ];
+              clef?: { clefType?: number; ClefType?: number };
+              Clef?: () => { clefType?: number; ClefType?: number } | undefined;
+              sourceNote?: {
+                Pitch?: { getHalfTone?: () => number };
+              };
+            }>;
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return;
+
+  // Build fast lookup for notehead marks by `${measureNum}:${beatKey}:${midi}`
+  const markMap = new Map<string, SheetNoteStatus>();
+  for (const m of noteMarks) {
+    const beatKey = Math.round(m.beatInMeasure * 24);
+    const key = `${m.measureNumber}:${beatKey}:${m.midi}`;
+    const existing = markMap.get(key);
+    // Prioritize wrong > warn > correct if multiple updates touch the same note
+    if (!existing || m.status === 'wrong' || (m.status === 'warn' && existing === 'correct')) {
+      markMap.set(key, m.status);
+    }
+  }
+
+  interface MeasureStaffAnchor {
+    svg: SVGSVGElement;
+    vfStave: {
+      getYForLine?: (line: number) => number;
+      getNoteStartX?: () => number;
+      getNoteEndX?: () => number;
+    };
+    clef: 'treble' | 'bass';
+    durationBeats: number;
+  }
+
+  const staffAnchorMap = new Map<string, MeasureStaffAnchor>(); // `${mNum}:${hand}`
+  const beatXMap = new Map<string, number>(); // `${mNum}:${beatKey}` -> SVG X center
+  const occupiedSpots: Array<{ mNum: number; hand: Hand; cx: number; cy: number }> = [];
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow)) continue;
+    const totalStaves = measureRow.length;
+
+    for (let staffIdx = 0; staffIdx < totalStaves; staffIdx++) {
+      const gMeasure = measureRow[staffIdx];
+      if (!gMeasure) continue;
+      const mNum = gMeasure.MeasureNumber;
+      if (typeof mNum !== 'number') continue;
+
+      const isRh =
+        handFilter === 'RH'
+          ? true
+          : handFilter === 'LH'
+            ? false
+            : totalStaves <= 1
+              ? true
+              : staffIdx < Math.ceil(totalStaves / 2);
+      const staffHand: Hand = isRh ? 'RH' : 'LH';
+      const vfStave = gMeasure.getVFStave?.();
+      const durationBeats = Math.max(0.5, (gMeasure.parentSourceMeasure?.Duration?.RealValue ?? 1) * 4);
+
+      let detectedClef: 'treble' | 'bass' = isRh ? 'treble' : 'bass';
+      let measureSvg: SVGSVGElement | null = null;
+
+      if (gMeasure.staffEntries) {
+        for (const se of gMeasure.staffEntries) {
+          const beatInMeasure = (se.relInMeasureTimestamp?.RealValue ?? 0) * 4;
+          const beatKey = Math.round(beatInMeasure * 24);
+          if (!se.graphicalVoiceEntries) continue;
+
+          for (const gve of se.graphicalVoiceEntries) {
+            const gveEl =
+              gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+            if (gveEl && !measureSvg && gveEl.ownerSVGElement) {
+              measureSvg = gveEl.ownerSVGElement;
+            }
+            if (!gve.notes) continue;
+
+            for (const gNote of gve.notes) {
+              const clefObj = gNote.Clef?.() ?? gNote.clef;
+              const cType = clefObj?.ClefType ?? clefObj?.clefType;
+              if (cType === 1) detectedClef = 'bass';
+              else if (cType === 0) detectedClef = 'treble';
+
+              const halfTone = gNote.sourceNote?.Pitch?.getHalfTone?.();
+              if (typeof halfTone !== 'number') continue;
+              const midi = halfTone + 12;
+
+              const vfTuple = gNote.vfnote;
+              const noteSvg =
+                vfTuple?.[0]?.getSVGElement?.() ?? vfTuple?.[0]?.attrs?.el ?? gveEl;
+              const keyIndex = vfTuple?.[1] ?? 0;
+              if (!noteSvg) continue;
+              if (!measureSvg && noteSvg.ownerSVGElement) {
+                measureSvg = noteSvg.ownerSVGElement;
+              }
+
+              const headNodes = noteSvg.querySelectorAll('.vf-notehead');
+              const headEl = headNodes[keyIndex] ?? headNodes[0];
+              if (!headEl) continue;
+
+              // Record beat X coordinate and occupied notehead position for phantom placement
+              try {
+                const bbox = (headEl as SVGGraphicsElement).getBBox();
+                if (bbox.width > 0) {
+                  const cx = bbox.x + bbox.width / 2;
+                  const cy = bbox.y + bbox.height / 2;
+                  if (!beatXMap.has(`${mNum}:${beatKey}`)) {
+                    beatXMap.set(`${mNum}:${beatKey}`, cx);
+                  }
+                  occupiedSpots.push({ mNum, hand: staffHand, cx, cy });
+                }
+              } catch {
+                // Ignore if element is temporarily detached
+              }
+
+              // Match accuracy status (with +-1 beatKey tolerance for triplet float rounding)
+              const status =
+                markMap.get(`${mNum}:${beatKey}:${midi}`) ??
+                markMap.get(`${mNum}:${beatKey - 1}:${midi}`) ??
+                markMap.get(`${mNum}:${beatKey + 1}:${midi}`);
+
+              if (status) {
+                colorizeNoteheadGroup(headEl, NOTE_STATUS_COLORS[status], true);
+              } else if (headEl.getAttribute('data-clavier-mark') === '1') {
+                colorizeNoteheadGroup(headEl, '#000000', false);
+              }
+            }
+          }
+        }
+      }
+
+      const fallbackSvg = measureSvg ?? (container.querySelector('svg') as SVGSVGElement | null);
+      if (vfStave && fallbackSvg && !staffAnchorMap.has(`${mNum}:${staffHand}`)) {
+        staffAnchorMap.set(`${mNum}:${staffHand}`, {
+          svg: fallbackSvg,
+          vfStave,
+          clef: detectedClef,
+          durationBeats,
+        });
+      }
+    }
+  }
+
+  if (phantomNotes.length === 0) return;
+
+  // Group phantom rendering layers by target SVG element
+  const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
+  const getLayer = (svg: SVGSVGElement): SVGGElement => {
+    let g = layerBySvg.get(svg);
+    if (!g) {
+      g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('class', 'clavier-phantom-layer');
+      g.setAttribute('pointer-events', 'none');
+      svg.appendChild(g);
+      layerBySvg.set(svg, g);
+    }
+    return g;
+  };
+
+  for (const ph of phantomNotes) {
+    const targetHand: Hand = handFilter !== 'both' ? handFilter : ph.hand;
+    const anchor =
+      staffAnchorMap.get(`${ph.measureNumber}:${targetHand}`) ??
+      staffAnchorMap.get(`${ph.measureNumber}:${targetHand === 'RH' ? 'LH' : 'RH'}`);
+    if (!anchor || !anchor.vfStave.getYForLine) continue;
+
+    const beatKey = Math.round(ph.beatInMeasure * 24);
+    let cx =
+      beatXMap.get(`${ph.measureNumber}:${beatKey}`) ??
+      beatXMap.get(`${ph.measureNumber}:${beatKey - 1}`) ??
+      beatXMap.get(`${ph.measureNumber}:${beatKey + 1}`);
+
+    if (typeof cx !== 'number') {
+      const startX = anchor.vfStave.getNoteStartX?.() ?? 0;
+      const endX = anchor.vfStave.getNoteEndX?.() ?? startX + 80;
+      const frac = Math.min(0.95, Math.max(0.05, ph.beatInMeasure / anchor.durationBeats));
+      cx = startX + frac * Math.max(20, endX - startX);
+    }
+
+    const { line, accidental, label } = midiToStaffDisplay(ph.playedMidi, keyFifths, anchor.clef);
+    const cy = anchor.vfStave.getYForLine(line);
+    if (!Number.isFinite(cy)) continue;
+
+    // Nudge slightly right if directly colliding with an engraved notehead or another phantom
+    let drawX = cx;
+    const collides = occupiedSpots.some(
+      (s) =>
+        s.mNum === ph.measureNumber &&
+        s.hand === targetHand &&
+        Math.abs(s.cx - drawX) < 9 &&
+        Math.abs(s.cy - cy) < 6,
+    );
+    if (collides) {
+      drawX += 13;
+    }
+    occupiedSpots.push({ mNum: ph.measureNumber, hand: targetHand, cx: drawX, cy });
+
+    const layer = getLayer(anchor.svg);
+    const group = document.createElementNS(SVG_NS, 'g');
+    group.setAttribute('class', 'clavier-phantom-note');
+
+    // Draw crimson ledger lines if phantom note sits outside the 5 staff lines
+    if (line <= -1) {
+      for (let L = -1; L >= Math.ceil(line); L--) {
+        const ly = anchor.vfStave.getYForLine(L);
+        const ledger = document.createElementNS(SVG_NS, 'line');
+        ledger.setAttribute('x1', String(drawX - 8.5));
+        ledger.setAttribute('x2', String(drawX + 8.5));
+        ledger.setAttribute('y1', String(ly));
+        ledger.setAttribute('y2', String(ly));
+        ledger.setAttribute('stroke', '#ef4444');
+        ledger.setAttribute('stroke-width', '1.25');
+        ledger.setAttribute('stroke-opacity', '0.78');
+        group.appendChild(ledger);
+      }
+    } else if (line >= 5) {
+      for (let L = 5; L <= Math.floor(line); L++) {
+        const ly = anchor.vfStave.getYForLine(L);
+        const ledger = document.createElementNS(SVG_NS, 'line');
+        ledger.setAttribute('x1', String(drawX - 8.5));
+        ledger.setAttribute('x2', String(drawX + 8.5));
+        ledger.setAttribute('y1', String(ly));
+        ledger.setAttribute('y2', String(ly));
+        ledger.setAttribute('stroke', '#ef4444');
+        ledger.setAttribute('stroke-width', '1.25');
+        ledger.setAttribute('stroke-opacity', '0.78');
+        group.appendChild(ledger);
+      }
+    }
+
+    // Key-signature-aware accidental symbol (♯, ♭, or ♮) to the left of the phantom notehead
+    if (accidental) {
+      const accEl = document.createElementNS(SVG_NS, 'text');
+      accEl.setAttribute('x', String(drawX - 10.5));
+      accEl.setAttribute('y', String(cy + 4));
+      accEl.setAttribute('text-anchor', 'middle');
+      accEl.setAttribute('font-size', '12');
+      accEl.setAttribute('font-weight', '700');
+      accEl.setAttribute('fill', '#dc2626');
+      accEl.textContent = accidental;
+      group.appendChild(accEl);
+    }
+
+    // Translucent dashed crimson phantom notehead
+    const head = document.createElementNS(SVG_NS, 'ellipse');
+    head.setAttribute('cx', String(drawX));
+    head.setAttribute('cy', String(cy));
+    head.setAttribute('rx', '5.6');
+    head.setAttribute('ry', '3.9');
+    head.setAttribute('transform', `rotate(-20 ${drawX} ${cy})`);
+    head.setAttribute('fill', '#ef4444');
+    head.setAttribute('fill-opacity', '0.3');
+    head.setAttribute('stroke', '#dc2626');
+    head.setAttribute('stroke-width', '1.65');
+    head.setAttribute('stroke-dasharray', '2.4 1.4');
+    group.appendChild(head);
+
+    // Subtle tiny pitch tag (e.g. "F♮" or "G♯") tucked to the right of the phantom note
+    const tag = document.createElementNS(SVG_NS, 'text');
+    tag.setAttribute('x', String(drawX + 8));
+    tag.setAttribute('y', String(cy + 3));
+    tag.setAttribute('font-size', '8.5');
+    tag.setAttribute('font-weight', '700');
+    tag.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+    tag.setAttribute('fill', '#dc2626');
+    tag.setAttribute('fill-opacity', '0.9');
+    tag.textContent = label;
+    group.appendChild(tag);
+
+    layer.appendChild(group);
+  }
+}
+
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   xmlText,
   startMeasure,
   endMeasure,
   focusLoopOnly,
   showScoreFingerings,
+  handFilter,
+  keyFifths,
+  noteMarks,
+  phantomNotes,
   zoom,
   cursorMeasureNumber,
   cursorBeatInMeasure,
@@ -116,6 +532,12 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   const isReadyRef = useRef(false);
   const cursorStepsRef = useRef<Array<{ measure: number; beat: number }>>([]);
   const currentStepIdxRef = useRef<number>(-1);
+  const noteMarksRef = useRef(noteMarks);
+  noteMarksRef.current = noteMarks;
+  const phantomNotesRef = useRef(phantomNotes);
+  phantomNotesRef.current = phantomNotes;
+  const keyFifthsRef = useRef(keyFifths);
+  keyFifthsRef.current = keyFifths;
   const [renderError, setRenderError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -176,13 +598,21 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
         osmd.EngravingRules.FingeringPaddingY = -0.1;
         osmd.zoom = zoom;
 
-        // Preserve hand coloring across autoResize re-renders as well as initial render
+        // Preserve hand coloring & note feedback overlay across autoResize re-renders as well as initial render
         const baseRender = osmd.render.bind(osmd);
         osmd.render = () => {
           baseRender();
           if (showScoreFingerings) {
-            colorizeSheetFingerings(osmd);
+            colorizeSheetFingerings(osmd, handFilter);
           }
+          applyNoteFeedbackOverlay(
+            osmd,
+            container,
+            noteMarksRef.current,
+            phantomNotesRef.current,
+            handFilter,
+            keyFifthsRef.current,
+          );
         };
 
         osmd.render();
@@ -229,6 +659,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     xmlText,
     zoom,
     showScoreFingerings,
+    handFilter,
     focusLoopOnly,
     focusLoopOnly ? startMeasure : 0,
     focusLoopOnly ? endMeasure : 0,
@@ -276,6 +707,20 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     cursor.show();
     currentStepIdxRef.current = targetIdx;
   }, [cursorMeasureNumber, cursorBeatInMeasure, loading]);
+
+  // Apply live notehead accuracy colors & phantom misplayed notes without re-engraving OSMD
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (!osmd || !isReadyRef.current) return;
+    applyNoteFeedbackOverlay(
+      osmd,
+      containerRef.current,
+      noteMarks,
+      phantomNotes,
+      handFilter,
+      keyFifths,
+    );
+  }, [noteMarks, phantomNotes, handFilter, keyFifths, loading]);
 
   return (
     <div className="sheet-viewer-shell">

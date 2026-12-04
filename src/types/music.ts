@@ -1,6 +1,7 @@
 import type { DifficultyReport } from '../engine/difficultyAnalyzer';
 
 export type Hand = 'RH' | 'LH';
+export type HandFilter = 'both' | Hand;
 
 export interface TempoEvent {
   beat: number; // quarter-note beat offset from start of piece
@@ -112,6 +113,23 @@ export interface NoteHitFeedback {
   offsetMs: number; // negative = early, positive = late
 }
 
+export type SheetNoteStatus = 'correct' | 'warn' | 'wrong';
+
+export interface SheetNoteMark {
+  measureNumber: number;
+  beatInMeasure: number;
+  midi: number;
+  status: SheetNoteStatus;
+}
+
+export interface SheetPhantomNote {
+  id: string;
+  measureNumber: number;
+  beatInMeasure: number;
+  playedMidi: number;
+  hand: Hand;
+}
+
 export interface LoopAttemptSummary {
   timestamp: number;
   mode: PracticeMode;
@@ -125,6 +143,10 @@ export interface LoopAttemptSummary {
   wrongNoteCount: number;
   pitchAccuracy: number; // 0-100
   timingScore: number; // 0-100 (100 in wait mode)
+  /** Note hold / articulation accuracy (0–100): holding sustained notes & lifting cleanly */
+  holdScore: number;
+  earlyReleaseCount: number;
+  overheldCount: number;
   overallScore: number; // 0-100
   avgOffsetMs: number; // signed average offset
   meanAbsOffsetMs: number;

@@ -7,7 +7,8 @@ export interface SimpleNote {
   tieStart?: boolean;
   tieStop?: boolean;
   fingering?: string;
-  tuplet?: { actual: number; normal: number };
+  tuplet?: { actual: number; normal: number; start?: boolean; stop?: boolean };
+  beam?: 'begin' | 'continue' | 'end';
 }
 
 export interface MeasureVoiceSpec {
@@ -58,10 +59,16 @@ function renderNoteXml(n: SimpleNote, voice: number, staff: number): string {
     parts.push('        </time-modification>');
   }
   parts.push(`        <staff>${staff}</staff>`);
-  if (n.tieStart || n.tieStop || n.fingering) {
+  if (n.beam && n.pitch) {
+    parts.push(`        <beam number="1">${n.beam}</beam>`);
+  }
+  const hasTupletNotation = Boolean(n.tuplet?.start || n.tuplet?.stop);
+  if (n.tieStart || n.tieStop || n.fingering || hasTupletNotation) {
     parts.push('        <notations>');
     if (n.tieStop) parts.push('          <tied type="stop"/>');
     if (n.tieStart) parts.push('          <tied type="start"/>');
+    if (n.tuplet?.start) parts.push('          <tuplet type="start" number="1"/>');
+    if (n.tuplet?.stop) parts.push('          <tuplet type="stop" number="1"/>');
     if (n.fingering) {
       parts.push('          <technical>');
       parts.push(`            <fingering>${n.fingering}</fingering>`);
@@ -561,17 +568,49 @@ export function buildFullSugarPlumXml(): string {
  * Divisions = 6 (triplet 8th=2, quarter=6, half=12, dotted-half=18)
  */
 export function buildFullJesuJoyXml(): string {
-  const tr = (pitch: string | undefined): SimpleNote => ({
-    pitch,
-    dur: 2,
-    type: 'eighth',
-    tuplet: { actual: 3, normal: 2 },
-  });
   const q = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 6, type: 'quarter' });
   const h = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 12, type: 'half' });
   const hd = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 18, type: 'half', dot: true });
 
-  const tripBar = (p: Array<string | undefined>): SimpleNote[] => p.map((x) => tr(x));
+  // Build 9 eighth-note triplets per 3/4 bar with explicit <tuplet start/stop> notations
+  // and clean per-beat beaming so OSMD/VexFlow compresses every 3 eighths to exactly 1 beat.
+  const tripBar = (p: Array<string | undefined>): SimpleNote[] => {
+    const out: SimpleNote[] = [];
+    for (let g = 0; g < p.length; g += 3) {
+      const group = p.slice(g, g + 3);
+      const pitchedIndices = group
+        .map((pitch, idx) => (pitch ? idx : -1))
+        .filter((idx) => idx >= 0);
+
+      for (let i = 0; i < group.length; i++) {
+        const pitch = group[i];
+        let beam: 'begin' | 'continue' | 'end' | undefined;
+        // Beam contiguous pitched notes within the triplet group (never beam rests)
+        if (pitch && pitchedIndices.length >= 2) {
+          const isContiguous =
+            pitchedIndices[pitchedIndices.length - 1] - pitchedIndices[0] + 1 === pitchedIndices.length;
+          if (isContiguous) {
+            if (i === pitchedIndices[0]) beam = 'begin';
+            else if (i === pitchedIndices[pitchedIndices.length - 1]) beam = 'end';
+            else beam = 'continue';
+          }
+        }
+        out.push({
+          pitch,
+          dur: 2,
+          type: 'eighth',
+          tuplet: {
+            actual: 3,
+            normal: 2,
+            start: i === 0,
+            stop: i === group.length - 1,
+          },
+          beam,
+        });
+      }
+    }
+    return out;
+  };
 
   // Reusable 8-bar iconic triplet ritornello (Voice 2 = triplets, Voice 3 = walking bass)
   const ritornelloBars = (): MeasureVoiceSpec[][] => [

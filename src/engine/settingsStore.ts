@@ -1,9 +1,10 @@
-import { ColorMode, HintMode, PracticeMode } from '../types/music';
+import { ColorMode, HandFilter, HintMode, PracticeMode } from '../types/music';
 import { INSTRUMENT_OPTIONS, SoundInstrumentId } from './audioEngine';
 
 export interface UserSettings {
   instrumentId: SoundInstrumentId;
   mode: PracticeMode;
+  handFilter: HandFilter;
   focusLoopOnly: boolean;
   tempoPercent: number;
   metronomeOn: boolean;
@@ -11,6 +12,7 @@ export interface UserSettings {
   backingOn: boolean;
   autoRampOn: boolean;
   waitPaced: boolean;
+  enforceSustainHold: boolean;
   expressiveTempo: boolean;
   keyRangeKey: '61' | '76' | '88';
   colorMode: ColorMode;
@@ -27,6 +29,7 @@ export interface UserSettings {
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   instrumentId: 'synth_piano',
   mode: 'wait',
+  handFilter: 'both',
   focusLoopOnly: true,
   tempoPercent: 65,
   metronomeOn: true,
@@ -34,6 +37,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   backingOn: true,
   autoRampOn: true,
   waitPaced: true,
+  enforceSustainHold: false,
   expressiveTempo: true,
   keyRangeKey: '61',
   colorMode: 'hand',
@@ -51,6 +55,7 @@ const SETTINGS_STORAGE_KEY = 'clavierlab_settings_v1';
 
 const VALID_INSTRUMENTS = new Set<string>(INSTRUMENT_OPTIONS.map((o) => o.id));
 const VALID_MODES = new Set<string>(['wait', 'rhythm', 'listen']);
+const VALID_HAND_FILTERS = new Set<string>(['both', 'RH', 'LH']);
 const VALID_KEY_RANGES = new Set<string>(['61', '76', '88']);
 const VALID_COLOR_MODES = new Set<string>(['hand', 'voice']);
 const VALID_HINT_MODES = new Set<string>(['always', 'fade', 'hesitation', 'off']);
@@ -70,6 +75,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.mode === 'string' && VALID_MODES.has(parsed.mode)
           ? (parsed.mode as PracticeMode)
           : DEFAULT_USER_SETTINGS.mode,
+      handFilter:
+        typeof parsed.handFilter === 'string' && VALID_HAND_FILTERS.has(parsed.handFilter)
+          ? (parsed.handFilter as HandFilter)
+          : DEFAULT_USER_SETTINGS.handFilter,
       focusLoopOnly:
         typeof parsed.focusLoopOnly === 'boolean'
           ? parsed.focusLoopOnly
@@ -98,6 +107,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.waitPaced === 'boolean'
           ? parsed.waitPaced
           : DEFAULT_USER_SETTINGS.waitPaced,
+      enforceSustainHold:
+        typeof parsed.enforceSustainHold === 'boolean'
+          ? parsed.enforceSustainHold
+          : DEFAULT_USER_SETTINGS.enforceSustainHold,
       expressiveTempo:
         typeof parsed.expressiveTempo === 'boolean'
           ? parsed.expressiveTempo

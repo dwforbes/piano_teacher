@@ -29,7 +29,9 @@ export interface StarterScore {
 export async function loadStarterScoreXml(entry: StarterScore): Promise<string> {
   if (entry.xml) return entry.xml;
   if (entry.url) {
-    const res = await fetch(entry.url);
+    // Resolve against the page, not the site root, so the build also works when hosted in a subdirectory.
+    const href = typeof document !== 'undefined' ? new URL(entry.url.replace(/^\//, ''), document.baseURI).href : entry.url;
+    const res = await fetch(href);
     if (!res.ok) {
       throw new Error(`Failed to fetch score (${res.status}): ${entry.url}`);
     }

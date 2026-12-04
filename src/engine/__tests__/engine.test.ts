@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { buildKeySignatureInfo, midiToPitchName, pitchToMidi } from '../musicXmlParser';
+import {
+  buildKeySignatureInfo,
+  getSustainedNotesAtBeat,
+  midiToPitchName,
+  pitchToMidi,
+} from '../musicXmlParser';
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
 import {
@@ -8,6 +13,7 @@ import {
   matchMidiActions,
 } from '../midiBindings';
 import { TempoMap } from '../tempoMap';
+import { buildFullJesuJoyXml } from '../../scores/holidayScores';
 import {
   RhythmScoringSession,
   buildWaitModeSummary,
@@ -332,5 +338,134 @@ describe('TempoMap (variable expressive tempo & strict mode)', () => {
     });
     expect(strict.hasTempoChanges()).toBe(false);
     expect(strict.beatToSeconds(8)).toBeCloseTo(8.0, 4);
+  });
+});
+
+describe("Jesu, Joy of Man's Desiring (3/4 triplet integrity)", () => {
+  it('emits balanced tuplet start/stop notations, beams, and exact 3/4 durations on all 54 measures', () => {
+    const xml = buildFullJesuJoyXml();
+    const measures = xml.match(/<measure number="\d+">[\s\S]*?<\/measure>/g) ?? [];
+    expect(measures.length).toBe(54);
+
+    for (const m of measures) {
+      const starts = (m.match(/<tuplet type="start" number="1"\/>/g) ?? []).length;
+      const stops = (m.match(/<tuplet type="stop" number="1"\/>/g) ?? []).length;
+      expect(starts).toBe(stops);
+
+      const beamBegins = (m.match(/<beam number="1">begin<\/beam>/g) ?? []).length;
+      const beamEnds = (m.match(/<beam number="1">end<\/beam>/g) ?? []).length;
+      expect(beamBegins).toBe(beamEnds);
+
+      // Verify every voice sums to exactly 18 divisions (3 quarter beats @ divisions=6)
+      const voiceTotals: Record<string, number> = {};
+      const notes = m.match(/<note>[\s\S]*?<\/note>/g) ?? [];
+      for (const n of notes) {
+        if (n.includes('<chord/>')) continue;
+        const v = (n.match(/<voice>(\d+)<\/voice>/) ?? [])[1] ?? '1';
+        const dur = parseInt((n.match(/<duration>(\d+)<\/duration>/) ?? [])[1] ?? '0', 10);
+        voiceTotals[v] = (voiceTotals[v] ?? 0) + dur;
+      }
+      for (const total of Object.values(voiceTotals)) {
+        expect(total).toBe(18);
+      }
+    }
+
+    // Opening 53 triplet bars each have 3 triplet groups (53 * 3 = 159)
+    const totalStarts = (xml.match(/<tuplet type="start" number="1"\/>/g) ?? []).length;
+    expect(totalStarts).toBe(159);
+  });
+});
+
+describe('getSustainedNotesAtBeat (polyphonic hold tracking)', () => {
+  it('tracks a whole note held across 4 quarter notes and releases cleanly at beat 4', () => {
+    const notes: NoteEvent[] = [
+      // LH whole note G2 (beat 0..4)
+      makeNote({ id: 'lh_whole', midi: 43, startBeat: 0, durationBeats: 4, soundingDurationBeats: 4, hand: 'LH' }),
+      // RH 4 quarter notes (beats 0, 1, 2, 3)
+      makeNote({ id: 'rh_0', midi: 67, startBeat: 0, durationBeats: 1, soundingDurationBeats: 1, hand: 'RH' }),
+      makeNote({ id: 'rh_1', midi: 69, startBeat: 1, durationBeats: 1, soundingDurationBeats: 1, hand: 'RH' }),
+      makeNote({ id: 'rh_2', midi: 71, startBeat: 2, durationBeats: 1, soundingDurationBeats: 1, hand: 'RH' }),
+      makeNote({ id: 'rh_3', midi: 72, startBeat: 3, durationBeats: 1, soundingDurationBeats: 1, hand: 'RH' }),
+    ];
+
+    // Beat 0: LH whole note is a fresh attack, not yet sustained from an earlier beat
+    expect(getSustainedNotesAtBeat(notes, 0, new Set([43, 67])).map((n) => n.midi)).toEqual([]);
+    // Beats 1, 2, 3: LH G2 must still be held through all three moving quarter notes
+    expect(getSustainedNotesAtBeat(notes, 1, new Set([69])).map((n) => n.midi)).toEqual([43]);
+    expect(getSustainedNotesAtBeat(notes, 2, new Set([71])).map((n) => n.midi)).toEqual([43]);
+    expect(getSustainedNotesAtBeat(notes, 3, new Set([72])).map((n) => n.midi)).toEqual([43]);
+    // Beat 4: whole note has finished -> cleanly released
+    expect(getSustainedNotesAtBeat(notes, 4, new Set([60])).map((n) => n.midi)).toEqual([]);
+  });
+
+  it('scores note hold / articulation accurately in Rhythm and Wait modes (including sustain pedal)', () => {
+    // 60 BPM => 1000ms per beat
+    const notes: NoteEvent[] = [
+      makeNote({ id: 'n1', midi: 60, startBeat: 0, durationBeats: 2, soundingDurationBeats: 2 }), // 2000ms
+      makeNote({ id: 'n2', midi: 64, startBeat: 2, durationBeats: 1, soundingDurationBeats: 1 }), // 1000ms
+      makeNote({ id: 'n3', midi: 67, startBeat: 3, durationBeats: 1, soundingDurationBeats: 1 }), // 1000ms
+    ];
+    const session = new RhythmScoringSession({
+      notes,
+      loopStartBeat: 0,
+      bpm: 60,
+      tempoPercent: 100,
+      startMeasure: 1,
+      endMeasure: 1,
+    });
+
+    // n1 (2000ms): released early at 400ms (cut short!)
+    session.recordNoteOn(60, 0);
+    session.recordNoteOff(60, 400);
+
+    // n2 (1000ms): key released at 300ms, BUT sustain pedal holds it cleanly until 950ms!
+    session.recordSustain(true, 1950);
+    session.recordNoteOn(64, 2000);
+    session.recordNoteOff(64, 2300);
+    session.recordSustain(false, 2950);
+
+    // n3 (1000ms): held way too long until 4900ms (overheld by 900ms!)
+    session.recordNoteOn(67, 3000);
+    session.recordNoteOff(67, 4900);
+
+    const rSum = session.finalize(90, 5000);
+    expect(rSum.pitchAccuracy).toBe(100);
+    expect(rSum.earlyReleaseCount).toBe(1);
+    expect(rSum.overheldCount).toBe(1);
+    expect(rSum.holdScore).toBeGreaterThan(30);
+    expect(rSum.holdScore).toBeLessThan(85);
+
+    // Wait mode summary penalizes early releases & overheld keys cleanly
+    const wClean = buildWaitModeSummary({
+      startMeasure: 1,
+      endMeasure: 1,
+      tempoPercent: 100,
+      bpm: 60,
+      expectedCount: 8,
+      wrongNoteCount: 0,
+      measureExpectedCounts: { 1: 8 },
+      measureWrongCounts: {},
+      sustainedChecks: 4,
+      earlyReleaseCount: 0,
+      overheldCount: 0,
+    });
+    expect(wClean.holdScore).toBe(100);
+
+    const wSloppy = buildWaitModeSummary({
+      startMeasure: 1,
+      endMeasure: 1,
+      tempoPercent: 100,
+      bpm: 60,
+      expectedCount: 8,
+      wrongNoteCount: 0,
+      measureExpectedCounts: { 1: 8 },
+      measureWrongCounts: {},
+      sustainedChecks: 4,
+      earlyReleaseCount: 2,
+      overheldCount: 2,
+    });
+    expect(wSloppy.holdScore).toBeLessThan(70);
+    expect(wSloppy.earlyReleaseCount).toBe(2);
+    expect(wSloppy.overheldCount).toBe(2);
   });
 });

@@ -8,9 +8,40 @@ import {
 export interface ExpectedTimedNote {
   note: NoteEvent;
   expectedTimeMs: number; // relative to loop audio start (0 = beat 0 of startMeasure)
+  expectedDurationMs: number; // written sounding duration (including ties) in ms
   matched: boolean;
+  hitTimeMs?: number;
+  releaseTimeMs?: number;
   offsetMs?: number;
   status?: 'hit' | 'early' | 'late' | 'missed';
+}
+
+/**
+ * Scores how faithfully a single note was held relative to its written duration.
+ * Allows natural musical legato overlap (+180ms / 125%) and crisp release (-120ms / 65%)
+ * without penalizing realistic piano playing.
+ */
+function scoreNoteHoldDuration(
+  actualHoldMs: number,
+  expectedDurationMs: number,
+): { score: number; kind: 'clean' | 'early' | 'overheld' } {
+  const minClean = expectedDurationMs * 0.65;
+  if (actualHoldMs < minClean && expectedDurationMs - actualHoldMs > 120) {
+    const score = Math.max(10, Math.round((actualHoldMs / Math.max(1, minClean)) * 100));
+    return { score, kind: 'early' };
+  }
+
+  const maxClean = expectedDurationMs * 1.25;
+  if (actualHoldMs > maxClean && actualHoldMs - expectedDurationMs > 180) {
+    const excess = actualHoldMs - expectedDurationMs - 180;
+    const score = Math.max(
+      15,
+      Math.round(100 - (excess / Math.max(300, expectedDurationMs)) * 85),
+    );
+    return { score, kind: 'overheld' };
+  }
+
+  return { score: 100, kind: 'clean' };
 }
 
 export interface TimingWindowConfig {
@@ -41,6 +72,8 @@ export function getTimingWindow(tempoPercent: number): TimingWindowConfig {
 export class RhythmScoringSession {
   private expected: ExpectedTimedNote[];
   private wrongNotes: Array<{ midi: number; timeMs: number }> = [];
+  private sustainDown = false;
+  private pedalSustainedMidis = new Set<number>();
   private window: TimingWindowConfig;
   private startMeasure: number;
   private endMeasure: number;
@@ -66,13 +99,31 @@ export class RhythmScoringSession {
 
     this.expected = params.notes
       .filter((n) => !n.isTiedContinuation)
-      .map((note) => ({
-        note,
-        expectedTimeMs: params.beatToSeconds
+      .map((note) => {
+        const expectedTimeMs = params.beatToSeconds
           ? params.beatToSeconds(note.startBeat) * 1000
-          : (note.startBeat - params.loopStartBeat) * msPerBeat,
-        matched: false,
-      }));
+          : (note.startBeat - params.loopStartBeat) * msPerBeat;
+        const expectedEndMs = params.beatToSeconds
+          ? params.beatToSeconds(note.startBeat + note.soundingDurationBeats) * 1000
+          : (note.startBeat + note.soundingDurationBeats - params.loopStartBeat) * msPerBeat;
+        return {
+          note,
+          expectedTimeMs,
+          expectedDurationMs: Math.max(80, expectedEndMs - expectedTimeMs),
+          matched: false,
+        };
+      });
+  }
+
+  private closeOpenMatchedNote(midi: number, elapsedMs: number): void {
+    // Close the most recently matched still-sounding note of this pitch
+    for (let i = this.expected.length - 1; i >= 0; i--) {
+      const item = this.expected[i];
+      if (item.matched && item.note.midi === midi && item.releaseTimeMs === undefined) {
+        item.releaseTimeMs = elapsedMs;
+        return;
+      }
+    }
   }
 
   /**
@@ -80,6 +131,10 @@ export class RhythmScoringSession {
    * Returns feedback if matched, or null if treated as an extra/wrong note.
    */
   public recordNoteOn(midi: number, elapsedMs: number): NoteHitFeedback | null {
+    // Re-striking a pitch naturally ends any previous sounding hold on that pitch
+    this.closeOpenMatchedNote(midi, elapsedMs);
+    this.pedalSustainedMidis.delete(midi);
+
     // Find the closest unmatched expected note with the same pitch within maxWindowMs
     let bestCandidate: ExpectedTimedNote | null = null;
     let bestAbsDiff = Infinity;
@@ -107,6 +162,7 @@ export class RhythmScoringSession {
     }
 
     bestCandidate.matched = true;
+    bestCandidate.hitTimeMs = elapsedMs;
     bestCandidate.offsetMs = offsetMs;
     bestCandidate.status = status;
 
@@ -116,6 +172,31 @@ export class RhythmScoringSession {
       status,
       offsetMs,
     };
+  }
+
+  /**
+   * Records key release so Rhythm Mode can score how cleanly note durations were held.
+   * Respects sustain pedal (CC64): if the damper pedal is down, the note keeps sustaining until pedal up.
+   */
+  public recordNoteOff(midi: number, elapsedMs: number): void {
+    if (this.sustainDown) {
+      this.pedalSustainedMidis.add(midi);
+      return;
+    }
+    this.closeOpenMatchedNote(midi, elapsedMs);
+  }
+
+  /**
+   * Records sustain pedal (CC64) state changes so pedal-held notes count toward Hold accuracy.
+   */
+  public recordSustain(down: boolean, elapsedMs: number): void {
+    this.sustainDown = down;
+    if (!down && this.pedalSustainedMidis.size > 0) {
+      for (const midi of this.pedalSustainedMidis) {
+        this.closeOpenMatchedNote(midi, elapsedMs);
+      }
+      this.pedalSustainedMidis.clear();
+    }
   }
 
   /**
@@ -142,12 +223,16 @@ export class RhythmScoringSession {
   /**
    * Computes the final summary at the end of a loop iteration.
    */
-  public finalize(passThreshold = 90): LoopAttemptSummary {
+  public finalize(passThreshold = 90, loopEndMs?: number): LoopAttemptSummary {
     const expectedCount = this.expected.length;
     let hitCount = 0;
     let sumOffset = 0;
     let sumAbsOffset = 0;
     let timingScoreSum = 0;
+    let holdScoreSum = 0;
+    let holdMeasuredCount = 0;
+    let earlyReleaseCount = 0;
+    let overheldCount = 0;
 
     // Track per-measure accuracy
     const measureStats = new Map<number, { total: number; scoreSum: number }>();
@@ -172,7 +257,23 @@ export class RhythmScoringSession {
           noteTiming = Math.max(55, 100 - frac * 45);
         }
         timingScoreSum += noteTiming;
-        mStat.scoreSum += 0.65 * 100 + 0.35 * noteTiming;
+
+        // Score note hold/articulation duration when release timing is available
+        let noteHold = 100;
+        if (item.hitTimeMs !== undefined) {
+          const endTime = item.releaseTimeMs ?? loopEndMs;
+          if (endTime !== undefined) {
+            const actualHoldMs = Math.max(0, endTime - item.hitTimeMs);
+            const holdEval = scoreNoteHoldDuration(actualHoldMs, item.expectedDurationMs);
+            noteHold = holdEval.score;
+            if (holdEval.kind === 'early') earlyReleaseCount += 1;
+            else if (holdEval.kind === 'overheld') overheldCount += 1;
+            holdScoreSum += noteHold;
+            holdMeasuredCount += 1;
+          }
+        }
+
+        mStat.scoreSum += 0.6 * 100 + 0.3 * noteTiming + 0.1 * noteHold;
       } else {
         item.status = 'missed';
       }
@@ -191,10 +292,17 @@ export class RhythmScoringSession {
     const timingScore =
       hitCount === 0 ? 0 : Math.round(timingScoreSum / hitCount);
 
+    const holdScore =
+      hitCount === 0
+        ? 0
+        : holdMeasuredCount === 0
+          ? 100
+          : Math.round(holdScoreSum / holdMeasuredCount);
+
     const overallScore =
       expectedCount === 0
         ? 100
-        : Math.round(pitchAccuracy * 0.68 + timingScore * 0.32);
+        : Math.round(pitchAccuracy * 0.62 + timingScore * 0.28 + holdScore * 0.1);
 
     const avgOffsetMs = hitCount === 0 ? 0 : Math.round(sumOffset / hitCount);
     const meanAbsOffsetMs = hitCount === 0 ? 0 : Math.round(sumAbsOffset / hitCount);
@@ -217,6 +325,9 @@ export class RhythmScoringSession {
       wrongNoteCount,
       pitchAccuracy,
       timingScore,
+      holdScore,
+      earlyReleaseCount,
+      overheldCount,
       overallScore,
       avgOffsetMs,
       meanAbsOffsetMs,
@@ -227,7 +338,7 @@ export class RhythmScoringSession {
 }
 
 /**
- * Helper to construct a LoopAttemptSummary for Wait Mode (pitch accuracy & mistake tracking).
+ * Helper to construct a LoopAttemptSummary for Wait Mode (pitch & hold accuracy tracking).
  */
 export function buildWaitModeSummary(params: {
   startMeasure: number;
@@ -238,6 +349,9 @@ export function buildWaitModeSummary(params: {
   wrongNoteCount: number;
   measureExpectedCounts: Record<number, number>;
   measureWrongCounts: Record<number, number>;
+  sustainedChecks?: number;
+  earlyReleaseCount?: number;
+  overheldCount?: number;
   passThreshold?: number;
 }): LoopAttemptSummary {
   const passThreshold = params.passThreshold ?? 90;
@@ -246,6 +360,15 @@ export function buildWaitModeSummary(params: {
     params.expectedCount === 0
       ? 100
       : Math.round((params.expectedCount / denom) * 100);
+
+  const earlyReleaseCount = params.earlyReleaseCount ?? 0;
+  const overheldCount = params.overheldCount ?? 0;
+  const holdDenom = Math.max(1, params.expectedCount, params.sustainedChecks ?? 0);
+  const holdPenalties = earlyReleaseCount * 1.0 + overheldCount * 0.65;
+  const holdScore =
+    params.expectedCount === 0
+      ? 100
+      : Math.max(0, Math.min(100, Math.round(100 * (1 - holdPenalties / holdDenom))));
 
   const measureScores: Record<number, number> = {};
   for (const [mStr, exp] of Object.entries(params.measureExpectedCounts)) {
@@ -267,6 +390,9 @@ export function buildWaitModeSummary(params: {
     wrongNoteCount: params.wrongNoteCount,
     pitchAccuracy,
     timingScore: 100,
+    holdScore,
+    earlyReleaseCount,
+    overheldCount,
     overallScore: pitchAccuracy,
     avgOffsetMs: 0,
     meanAbsOffsetMs: 0,

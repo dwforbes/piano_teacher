@@ -26,6 +26,7 @@ import {
 import {
   ColorMode,
   Hand,
+  HandFilter,
   HintMode,
   KEY_RANGES,
   LoopAttemptSummary,
@@ -33,11 +34,15 @@ import {
   ParsedScore,
   PracticeMode,
   ScoreProgress,
+  SheetNoteMark,
+  SheetNoteStatus,
+  SheetPhantomNote,
 } from './types/music';
 import {
   buildChordSlices,
   buildSheetXmlWithFingerings,
   extractMusicXmlFromFile,
+  getSustainedNotesAtBeat,
   midiToPitchName,
   parseMusicXml,
 } from './engine/musicXmlParser';
@@ -128,6 +133,7 @@ export function App() {
   const [backingOn, setBackingOn] = useState(initialSettings.backingOn);
   const [autoRampOn, setAutoRampOn] = useState(initialSettings.autoRampOn);
   const [waitPaced, setWaitPaced] = useState(initialSettings.waitPaced);
+  const [enforceSustainHold, setEnforceSustainHold] = useState(initialSettings.enforceSustainHold);
   const [expressiveTempo, setExpressiveTempo] = useState(initialSettings.expressiveTempo);
   const [streakTarget] = useState(3);
 
@@ -144,13 +150,21 @@ export function App() {
   const [zoom, setZoom] = useState(initialSettings.zoom);
 
   // ---- Hand & Voice isolation ----
-  const [activeHands, setActiveHands] = useState<Record<Hand, boolean>>({ RH: true, LH: true });
+  const [handFilter, setHandFilter] = useState<HandFilter>(initialSettings.handFilter);
+  const activeHands = useMemo<Record<Hand, boolean>>(
+    () => ({ RH: handFilter !== 'LH', LH: handFilter !== 'RH' }),
+    [handFilter],
+  );
   const [activeVoiceKeys, setActiveVoiceKeys] = useState<Set<string>>(
     () => new Set(score.voices.map((v) => v.voiceKey)),
   );
 
   // ---- Live execution & feedback UI state ----
   const [pressedMidis, setPressedMidis] = useState<Set<number>>(new Set());
+  const [pedalHeldMidis, setPedalHeldMidis] = useState<Set<number>>(new Set());
+  const pressedMidisRef = useRef<Set<number>>(new Set());
+  const pedalHeldMidisRef = useRef<Set<number>>(new Set());
+  const sustainDownRef = useRef<boolean>(false);
   const [wrongMidiFlash, setWrongMidiFlash] = useState<Set<number>>(new Set());
   const [correctMidiFlash, setCorrectMidiFlash] = useState<Set<number>>(new Set());
   const [cursorPos, setCursorPos] = useState<{ measure: number; beat: number }>({
@@ -164,6 +178,10 @@ export function App() {
     text: string;
     tone: 'good' | 'warn' | 'bad';
   } | null>(null);
+  const [sheetNoteMarks, setSheetNoteMarks] = useState<SheetNoteMark[]>([]);
+  const [sheetPhantomNotes, setSheetPhantomNotes] = useState<SheetPhantomNote[]>([]);
+  const liveTimingTimerRef = useRef<number | null>(null);
+  const waitPassFinishedRef = useRef<boolean>(false);
   const [lastSummary, setLastSummary] = useState<LoopAttemptSummary | null>(null);
   const [streak, setStreak] = useState(0);
   const [rampBanner, setRampBanner] = useState<string | null>(null);
@@ -204,6 +222,16 @@ export function App() {
     [score, startMeasure, endMeasure, activeHands, activeVoiceKeys],
   );
 
+  const noteById = useMemo(() => {
+    const map = new Map<string, NoteEvent>();
+    for (const n of score.notes) {
+      map.set(n.id, n);
+    }
+    return map;
+  }, [score.notes]);
+
+  // Backing notes only include muted voices within the active hand(s);
+  // in Single-Hand mode (RH Only / LH Only), the hidden hand is completely removed from playback.
   const loopNotesBacking = useMemo(
     () =>
       score.notes.filter(
@@ -211,19 +239,22 @@ export function App() {
           !n.isTiedContinuation &&
           n.measureNumber >= startMeasure &&
           n.measureNumber <= endMeasure &&
-          (!activeHands[n.hand] || !activeVoiceKeys.has(n.voiceKey)),
+          activeHands[n.hand] &&
+          !activeVoiceKeys.has(n.voiceKey),
       ),
     [score, startMeasure, endMeasure, activeHands, activeVoiceKeys],
   );
 
-  // Build display MusicXML with fingerings injected/stripped above each clef for OSMD
+  // Build display MusicXML with fingerings injected/stripped above each clef
+  // and pruned to a single staff/hand when RH Only or LH Only is selected.
   const sheetXml = useMemo(
     () =>
       buildSheetXmlWithFingerings(score.xmlText, score.notes, {
         showOnScore: showScoreFingerings,
         includeAuto: showAutoFingering,
+        handFilter,
       }),
-    [score.xmlText, score.notes, showScoreFingerings, showAutoFingering],
+    [score.xmlText, score.notes, showScoreFingerings, showAutoFingering, handFilter],
   );
 
   // Live practice-adjusted difficulty (reflects your current loop, tempo %, and active hands/voices!)
@@ -268,6 +299,12 @@ export function App() {
   const waitPacedRef = useRef(waitPaced);
   waitPacedRef.current = waitPaced;
 
+  const enforceSustainHoldRef = useRef(enforceSustainHold);
+  enforceSustainHoldRef.current = enforceSustainHold;
+
+  const loopNotesActiveRef = useRef(loopNotesActive);
+  loopNotesActiveRef.current = loopNotesActive;
+
   const midiBindingsRef = useRef(midiBindings);
   midiBindingsRef.current = midiBindings;
 
@@ -283,6 +320,9 @@ export function App() {
   const satisfiedInSliceRef = useRef<Set<number>>(new Set());
   const waitWrongCountRef = useRef(0);
   const waitMeasureWrongRef = useRef<Record<number, number>>({});
+  const waitSustainedChecksRef = useRef(0);
+  const waitEarlyReleaseCountRef = useRef(0);
+  const waitOverheldKeysRef = useRef<Set<string>>(new Set());
   const waitHoldRef = useRef<{
     completedMidis: Set<number>;
     nextSliceIdx: number;
@@ -297,6 +337,77 @@ export function App() {
   const inCountInRef = useRef<boolean>(false);
   const rafIdRef = useRef<number | null>(null);
   const restartLoopFnRef = useRef<((overrideTempoPercent?: number, resumeFromBeat?: number) => void) | null>(null);
+
+  // Helper to show a live timing/wrong-key pill that auto-clears after N beats (default 2 beats)
+  const setTimedLiveNote = useCallback(
+    (
+      next: { text: string; tone: 'good' | 'warn' | 'bad' } | null,
+      autoClearBeats?: number,
+    ) => {
+      if (liveTimingTimerRef.current !== null) {
+        window.clearTimeout(liveTimingTimerRef.current);
+        liveTimingTimerRef.current = null;
+      }
+      setLiveTimingNote(next);
+      if (!next) return;
+
+      const beatsToHold = autoClearBeats ?? (next.tone === 'bad' || next.tone === 'warn' ? 2 : 0);
+      if (beatsToHold > 0) {
+        const msPerBeat = 60000 / Math.max(20, effectiveBpm);
+        const timeoutMs = Math.min(2800, Math.max(850, Math.round(beatsToHold * msPerBeat)));
+        liveTimingTimerRef.current = window.setTimeout(() => {
+          liveTimingTimerRef.current = null;
+          setLiveTimingNote(null);
+        }, timeoutMs);
+      }
+    },
+    [effectiveBpm],
+  );
+
+  const clearSheetFeedback = useCallback(() => {
+    setSheetNoteMarks([]);
+    setSheetPhantomNotes([]);
+    waitPassFinishedRef.current = false;
+  }, []);
+
+  const recordSheetNoteMark = useCallback(
+    (measureNumber: number, beatInMeasure: number, midi: number, status: SheetNoteStatus) => {
+      setSheetNoteMarks((prev) => {
+        const beatKey = Math.round(beatInMeasure * 24);
+        const idx = prev.findIndex(
+          (m) =>
+            m.measureNumber === measureNumber &&
+            Math.round(m.beatInMeasure * 24) === beatKey &&
+            m.midi === midi,
+        );
+        if (idx >= 0) {
+          const cur = prev[idx];
+          // Preserve 'wrong' if the player already slipped on this note before recovering
+          if (cur.status === 'wrong' && status !== 'wrong') return prev;
+          if (cur.status === status) return prev;
+          const next = prev.slice();
+          next[idx] = { ...cur, status };
+          return next;
+        }
+        return [...prev, { measureNumber, beatInMeasure, midi, status }];
+      });
+    },
+    [],
+  );
+
+  const recordSheetPhantom = useCallback(
+    (measureNumber: number, beatInMeasure: number, playedMidi: number, hand: Hand) => {
+      const beatKey = Math.round(beatInMeasure * 24);
+      const id = `${measureNumber}:${beatKey}:${playedMidi}:${hand}`;
+      setSheetPhantomNotes((prev) => {
+        if (prev.some((p) => p.id === id)) return prev;
+        // Cap phantoms per pass so SVG stays snappy
+        const next = prev.length >= 80 ? prev.slice(prev.length - 79) : prev;
+        return [...next, { id, measureNumber, beatInMeasure, playedMidi, hand }];
+      });
+    },
+    [],
+  );
 
   // Helper to flash a MIDI key green or red briefly
   const flashKey = useCallback((midi: number, kind: 'correct' | 'wrong') => {
@@ -336,7 +447,11 @@ export function App() {
     setScore(newScore);
     if (starterId) setSelectedStarterId(starterId);
     setProgress(loadScoreProgress(newScore.id));
-    setActiveHands({ RH: true, LH: true });
+    setHandFilter((prev) => {
+      if (prev === 'both') return 'both';
+      const hasTarget = newScore.notes.some((n) => n.hand === prev);
+      return hasTarget ? prev : 'both';
+    });
     setActiveVoiceKeys(new Set(newScore.voices.map((v) => v.voiceKey)));
 
     const firstNum = newScore.measures[0]?.number ?? 1;
@@ -351,6 +466,9 @@ export function App() {
     setRampBanner(null);
     setLoopIteration(0);
     setUploadError(null);
+    setSheetNoteMarks([]);
+    setSheetPhantomNotes([]);
+    waitPassFinishedRef.current = false;
   }, []);
 
   // Cancel any in-flight Wait Mode beat-hold glide
@@ -368,6 +486,9 @@ export function App() {
     satisfiedInSliceRef.current.clear();
     waitWrongCountRef.current = 0;
     waitMeasureWrongRef.current = {};
+    waitSustainedChecksRef.current = 0;
+    waitEarlyReleaseCountRef.current = 0;
+    waitOverheldKeysRef.current.clear();
     recentCompletedRef.current = null;
     sliceIdxRef.current = 0;
     setCurrentSliceIdx(0);
@@ -417,6 +538,7 @@ export function App() {
       playbackGenRef.current += 1;
       if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
       if (waitRafRef.current !== null) cancelAnimationFrame(waitRafRef.current);
+      if (liveTimingTimerRef.current !== null) window.clearTimeout(liveTimingTimerRef.current);
       audioEngine.stopAll();
     };
   }, []);
@@ -426,6 +548,7 @@ export function App() {
     saveUserSettings({
       instrumentId,
       mode,
+      handFilter,
       focusLoopOnly,
       tempoPercent,
       metronomeOn,
@@ -433,6 +556,7 @@ export function App() {
       backingOn,
       autoRampOn,
       waitPaced,
+      enforceSustainHold,
       expressiveTempo,
       keyRangeKey,
       colorMode,
@@ -448,6 +572,7 @@ export function App() {
   }, [
     instrumentId,
     mode,
+    handFilter,
     focusLoopOnly,
     tempoPercent,
     metronomeOn,
@@ -455,6 +580,7 @@ export function App() {
     backingOn,
     autoRampOn,
     waitPaced,
+    enforceSustainHold,
     expressiveTempo,
     keyRangeKey,
     colorMode,
@@ -663,6 +789,7 @@ export function App() {
       }
 
       if (!isResuming) {
+        clearSheetFeedback();
         setCursorPos({ measure: startMeasure, beat: 0 });
         setCurrentSliceIdx(0);
         sliceIdxRef.current = 0;
@@ -744,7 +871,13 @@ export function App() {
         if (modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const newlyMissed = rhythmSessionRef.current.collectNewlyMissed(elapsedSec * 1000);
           if (newlyMissed.length > 0) {
-            setLiveTimingNote({ text: `Missed ${midiToPitchName(newlyMissed[0].midi)}`, tone: 'bad' });
+            setTimedLiveNote({ text: `Missed ${midiToPitchName(newlyMissed[0].midi)}`, tone: 'bad' }, 2);
+            for (const mFb of newlyMissed) {
+              const ev = noteById.get(mFb.noteId);
+              if (ev) {
+                recordSheetNoteMark(ev.measureNumber, ev.beatInMeasure, ev.midi, 'wrong');
+              }
+            }
           }
         }
 
@@ -754,7 +887,7 @@ export function App() {
           if (passGen !== playbackGenRef.current) return;
           let nextTempoOverride: number | undefined;
           if (modeRef.current === 'rhythm' && rhythmSessionRef.current) {
-            const summary = rhythmSessionRef.current.finalize(90);
+            const summary = rhythmSessionRef.current.finalize(90, loopDurationSec * 1000);
             nextTempoOverride = handleLoopComplete(summary);
           } else {
             setLoopIteration((n) => n + 1);
@@ -779,6 +912,10 @@ export function App() {
       loopNotesBacking,
       handleLoopComplete,
       expressiveTempo,
+      clearSheetFeedback,
+      noteById,
+      recordSheetNoteMark,
+      setTimedLiveNote,
     ],
   );
 
@@ -794,19 +931,21 @@ export function App() {
 
     setIsPlaying(true);
     isPlayingRef.current = true;
-    setLiveTimingNote(null);
+    setTimedLiveNote(null);
+    clearSheetFeedback();
 
     if (modeRef.current === 'wait') {
       resetWaitCounters();
     } else {
       startTimedPass();
     }
-  }, [stopPlayback, resetWaitCounters, startTimedPass]);
+  }, [stopPlayback, resetWaitCounters, startTimedPass, setTimedLiveNote, clearSheetFeedback]);
 
   // Restart current loop cleanly
   const restartLoop = useCallback(() => {
     audioEngine.ensureContext();
-    setLiveTimingNote(null);
+    setTimedLiveNote(null);
+    clearSheetFeedback();
     if (modeRef.current === 'wait') {
       resetWaitCounters();
       if (!isPlayingRef.current) {
@@ -818,7 +957,7 @@ export function App() {
       isPlayingRef.current = true;
       startTimedPass();
     }
-  }, [resetWaitCounters, startTimedPass]);
+  }, [resetWaitCounters, startTimedPass, setTimedLiveNote, clearSheetFeedback]);
 
   // Live-resync Listen / Rhythm playback IN PLACE whenever Tempo %, Metronome,
   // Backing Voices, or Expressive Tempo changes while playing!
@@ -838,6 +977,8 @@ export function App() {
       stopPlayback();
     }
     resetWaitCounters();
+    clearSheetFeedback();
+    setTimedLiveNote(null);
   }, [startMeasure, endMeasure, mode, activeHands, activeVoiceKeys, score.id]);
 
   // Hesitation timer for Wait Mode when hintMode === 'hesitation'
@@ -877,10 +1018,16 @@ export function App() {
           wrongNoteCount: waitWrongCountRef.current,
           measureExpectedCounts: measureExp,
           measureWrongCounts: waitMeasureWrongRef.current,
+          sustainedChecks: waitSustainedChecksRef.current,
+          earlyReleaseCount: waitEarlyReleaseCountRef.current,
+          overheldCount: waitOverheldKeysRef.current.size,
         });
         handleLoopComplete(summary);
         waitWrongCountRef.current = 0;
         waitMeasureWrongRef.current = {};
+        waitSustainedChecksRef.current = 0;
+        waitEarlyReleaseCountRef.current = 0;
+        waitOverheldKeysRef.current.clear();
         sliceIdxRef.current = 0;
         setCurrentSliceIdx(0);
         setCursorPos({
@@ -890,14 +1037,18 @@ export function App() {
         setNoteProgress({
           progress: 0,
           phase: 'waiting',
-          label: `Loop done (${summary.pitchAccuracy}%) — ready for m.${slices[0].measureNumber}`,
+          label: `Loop done (Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%) — ready for m.${slices[0].measureNumber}`,
           holdingMidis: new Set(),
           beatLabel: `m.${slices[0].measureNumber}`,
         });
-        setLiveTimingNote({
-          text: `Loop done! ${summary.pitchAccuracy}% accuracy`,
-          tone: summary.passed ? 'good' : 'warn',
-        });
+        waitPassFinishedRef.current = true;
+        setTimedLiveNote(
+          {
+            text: `Loop done! Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%`,
+            tone: summary.passed ? 'good' : 'warn',
+          },
+          4,
+        );
       } else {
         sliceIdxRef.current = nextIdx;
         setCurrentSliceIdx(nextIdx);
@@ -920,13 +1071,26 @@ export function App() {
   // ---- Incoming NoteOn / NoteOff handler (shared by Web MIDI & Virtual Keyboard) ----
   const handleNoteInput = useCallback(
     (midi: number, type: 'noteon' | 'noteoff', velocity = 0.78) => {
+      const isMidiSounding = (m: number) =>
+        pressedMidisRef.current.has(m) || pedalHeldMidisRef.current.has(m);
+
       if (type === 'noteon') {
         audioEngine.noteOn(midi, velocity);
+        pressedMidisRef.current.add(midi);
         setPressedMidis((prev) => {
           const next = new Set(prev);
           next.add(midi);
           return next;
         });
+        if (pedalHeldMidisRef.current.has(midi)) {
+          pedalHeldMidisRef.current.delete(midi);
+          setPedalHeldMidis((prev) => {
+            if (!prev.has(midi)) return prev;
+            const next = new Set(prev);
+            next.delete(midi);
+            return next;
+          });
+        }
 
         if (!isPlayingRef.current) return;
 
@@ -958,10 +1122,13 @@ export function App() {
             } else {
               // Genuinely wrong note pressed during the hold window
               flashKey(midi, 'wrong');
-              setLiveTimingNote({
-                text: `Holding beat — wait for ${upcomingSlice ? upcomingSlice.notes.map((n) => n.pitchName).join('+') : 'next beat'}`,
-                tone: 'warn',
-              });
+              setTimedLiveNote(
+                {
+                  text: `Holding beat — wait for ${upcomingSlice ? upcomingSlice.notes.map((n) => n.pitchName).join('+') : 'next beat'}`,
+                  tone: 'warn',
+                },
+                2,
+              );
               return;
             }
           }
@@ -970,18 +1137,56 @@ export function App() {
           const slice = slices[idx];
           if (!slice) return;
 
+          // When starting a fresh loop pass after finishing the previous pass, clear old pass marks
+          if (waitPassFinishedRef.current && idx === 0 && satisfiedInSliceRef.current.size === 0) {
+            clearSheetFeedback();
+          }
+
           const requiredMidis = new Set(slice.notes.map((n) => n.midi));
+          const sustainedForSlice = getSustainedNotesAtBeat(
+            loopNotesActiveRef.current,
+            slice.startBeat,
+            requiredMidis,
+          );
+          const sustainedMidis = new Set(sustainedForSlice.map((n) => n.midi));
+          const isRestoringSustainedHold =
+            enforceSustainHoldRef.current && sustainedMidis.has(midi);
 
-          if (requiredMidis.has(midi)) {
-            satisfiedInSliceRef.current.add(midi);
+          if (requiredMidis.has(midi) || isRestoringSustainedHold) {
+            if (requiredMidis.has(midi)) {
+              satisfiedInSliceRef.current.add(midi);
+              recordSheetNoteMark(slice.measureNumber, slice.beatInMeasure, midi, 'correct');
+            }
             flashKey(midi, 'correct');
+            // Clear any lingering wrong-key warning immediately upon playing a correct note
+            setTimedLiveNote(null);
 
-            // Check if all required notes in this chord slice have been struck
+            // Check if all required attack notes in this chord slice have been struck
             let allDone = true;
             for (const req of requiredMidis) {
               if (!satisfiedInSliceRef.current.has(req)) {
                 allDone = false;
                 break;
+              }
+            }
+
+            // If Hold Check is ON, also verify all sustained notes from earlier beats are still held (or pedaled)
+            if (allDone && sustainedForSlice.length > 0) {
+              const missingHolds = sustainedForSlice.filter((sn) => !isMidiSounding(sn.midi));
+              if (enforceSustainHoldRef.current && missingHolds.length > 0) {
+                waitEarlyReleaseCountRef.current += missingHolds.length;
+                setTimedLiveNote(
+                  {
+                    text: `Keep holding ${missingHolds.map((n) => n.pitchName).join(' + ')} to continue`,
+                    tone: 'warn',
+                  },
+                  2,
+                );
+                return;
+              }
+              waitSustainedChecksRef.current += sustainedForSlice.length;
+              if (!enforceSustainHoldRef.current && missingHolds.length > 0) {
+                waitEarlyReleaseCountRef.current += missingHolds.length;
               }
             }
 
@@ -1075,10 +1280,29 @@ export function App() {
             waitMeasureWrongRef.current[slice.measureNumber] =
               (waitMeasureWrongRef.current[slice.measureNumber] ?? 0) + 1;
             flashKey(midi, 'wrong');
-            setLiveTimingNote({
-              text: `Wrong key (${midiToPitchName(midi)})`,
-              tone: 'bad',
-            });
+            setTimedLiveNote(
+              {
+                text: `Wrong key (${midiToPitchName(midi)})`,
+                tone: 'bad',
+              },
+              2,
+            );
+
+            // Color unsatisfied expected notes at this beat crimson & draw the phantom note played instead
+            let closestHand: Hand = handFilter !== 'both' ? handFilter : midi >= 60 ? 'RH' : 'LH';
+            let bestDist = Infinity;
+            for (const expNote of slice.notes) {
+              if (!satisfiedInSliceRef.current.has(expNote.midi)) {
+                recordSheetNoteMark(expNote.measureNumber, expNote.beatInMeasure, expNote.midi, 'wrong');
+              }
+              const dist = Math.abs(expNote.midi - midi);
+              if (dist < bestDist) {
+                bestDist = dist;
+                closestHand = handFilter !== 'both' ? handFilter : expNote.hand;
+              }
+            }
+            recordSheetPhantom(slice.measureNumber, slice.beatInMeasure, midi, closestHand);
+
             if (hintModeRef.current === 'hesitation') {
               setHesitationRevealed(true);
             }
@@ -1094,30 +1318,97 @@ export function App() {
             flashKey(midi, 'correct');
             const rounded = Math.round(fb.offsetMs);
             const sign = rounded >= 0 ? '+' : '';
+            const matchedNote = noteById.get(fb.noteId);
             if (fb.status === 'hit') {
-              setLiveTimingNote({ text: `Perfect (${sign}${rounded}ms)`, tone: 'good' });
+              setTimedLiveNote({ text: `Perfect (${sign}${rounded}ms)`, tone: 'good' }, 2);
+              if (matchedNote) {
+                recordSheetNoteMark(matchedNote.measureNumber, matchedNote.beatInMeasure, matchedNote.midi, 'correct');
+              }
             } else {
-              setLiveTimingNote({
-                text: `${fb.status === 'early' ? 'Early' : 'Late'} (${sign}${rounded}ms)`,
-                tone: 'warn',
-              });
+              setTimedLiveNote(
+                {
+                  text: `${fb.status === 'early' ? 'Early' : 'Late'} (${sign}${rounded}ms)`,
+                  tone: 'warn',
+                },
+                2,
+              );
+              if (matchedNote) {
+                recordSheetNoteMark(matchedNote.measureNumber, matchedNote.beatInMeasure, matchedNote.midi, 'warn');
+              }
             }
           } else {
             flashKey(midi, 'wrong');
-            setLiveTimingNote({
-              text: `Extra/Wrong (${midiToPitchName(midi)})`,
-              tone: 'bad',
-            });
+            setTimedLiveNote(
+              {
+                text: `Extra/Wrong (${midiToPitchName(midi)})`,
+                tone: 'bad',
+              },
+              2,
+            );
+            // Place a phantom note right at the current rhythmic position on the closest hand's staff
+            const beatNow = currentTimedBeatRef.current;
+            if (beatNow !== null && !inCountInRef.current) {
+              let curM = score.measures.find((m) => m.number === startMeasure) ?? score.measures[0];
+              for (const m of score.measures) {
+                if (m.number < startMeasure || m.number > endMeasure) continue;
+                if (beatNow >= m.startBeat - 1e-4) curM = m;
+                else break;
+              }
+              if (curM) {
+                const beatInM = Math.max(0, beatNow - curM.startBeat);
+                const phantomHand: Hand = handFilter !== 'both' ? handFilter : midi >= 60 ? 'RH' : 'LH';
+                recordSheetPhantom(curM.number, beatInM, midi, phantomHand);
+              }
+            }
           }
         }
       } else {
         audioEngine.noteOff(midi);
+        pressedMidisRef.current.delete(midi);
         setPressedMidis((prev) => {
           if (!prev.has(midi)) return prev;
           const next = new Set(prev);
           next.delete(midi);
           return next;
         });
+
+        // Record NoteOff in Rhythm Mode for note hold / articulation scoring
+        if (isPlayingRef.current && modeRef.current === 'rhythm' && rhythmSessionRef.current) {
+          const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
+          rhythmSessionRef.current.recordNoteOff(midi, elapsedMs);
+        }
+
+        // If damper pedal (CC64) is down, the string keeps sustaining
+        if (sustainDownRef.current) {
+          pedalHeldMidisRef.current.add(midi);
+          setPedalHeldMidis((prev) => {
+            if (prev.has(midi)) return prev;
+            const next = new Set(prev);
+            next.add(midi);
+            return next;
+          });
+        } else if (
+          enforceSustainHoldRef.current &&
+          isPlayingRef.current &&
+          (modeRef.current === 'wait' || modeRef.current === 'rhythm')
+        ) {
+          // Gentle early-release check when a sustained note still has > 0.15 beats remaining
+          const checkBeat =
+            modeRef.current === 'wait'
+              ? slicesRef.current[sliceIdxRef.current]?.startBeat
+              : currentTimedBeatRef.current;
+          if (typeof checkBeat === 'number') {
+            const stillSustaining = getSustainedNotesAtBeat(
+              loopNotesActiveRef.current,
+              checkBeat,
+              undefined,
+              0.15,
+            );
+            if (stillSustaining.some((sn) => sn.midi === midi)) {
+              setTimedLiveNote({ text: `Keep holding ${midiToPitchName(midi)}!`, tone: 'warn' }, 2);
+            }
+          }
+        }
       }
     },
     [
@@ -1127,6 +1418,13 @@ export function App() {
       endMeasure,
       score.measures,
       commitWaitAdvance,
+      handFilter,
+      startMeasure,
+      noteById,
+      setTimedLiveNote,
+      clearSheetFeedback,
+      recordSheetNoteMark,
+      recordSheetPhantom,
     ],
   );
 
@@ -1270,7 +1568,17 @@ export function App() {
 
     const unsubCC = midiManager.onControl((ev) => {
       if (ev.controller === 64) {
-        audioEngine.setSustain(ev.value >= 64);
+        const down = ev.value >= 64;
+        audioEngine.setSustain(down);
+        sustainDownRef.current = down;
+        if (isPlayingRef.current && modeRef.current === 'rhythm' && rhythmSessionRef.current) {
+          const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
+          rhythmSessionRef.current.recordSustain(down, elapsedMs);
+        }
+        if (!down && pedalHeldMidisRef.current.size > 0) {
+          pedalHeldMidisRef.current.clear();
+          setPedalHeldMidis(new Set());
+        }
       }
     });
 
@@ -1366,12 +1674,35 @@ export function App() {
     }
   };
 
-  // Toggle individual voice isolation
+  // Switch between Both Hands, RH Only, or LH Only (removes the other hand from score & playback)
+  const selectHandFilter = (next: HandFilter) => {
+    setHandFilter(next);
+    // Ensure all voices belonging to the newly selected hand(s) are enabled
+    setActiveVoiceKeys((prev) => {
+      const updated = new Set(prev);
+      for (const v of score.voices) {
+        if (next === 'both' || v.hand === next) {
+          updated.add(v.voiceKey);
+        }
+      }
+      return updated;
+    });
+  };
+
+  // Toggle individual voice isolation (within visible hand(s))
+  const visibleVoices = useMemo(
+    () => score.voices.filter((v) => activeHands[v.hand]),
+    [score.voices, activeHands],
+  );
+
   const toggleVoice = (voiceKey: string) => {
     setActiveVoiceKeys((prev) => {
       const next = new Set(prev);
       if (next.has(voiceKey)) {
-        if (next.size > 1) next.delete(voiceKey);
+        const remainingVisible = visibleVoices.filter(
+          (v) => v.voiceKey !== voiceKey && next.has(v.voiceKey),
+        );
+        if (remainingVisible.length >= 1) next.delete(voiceKey);
       } else {
         next.add(voiceKey);
       }
@@ -1381,12 +1712,14 @@ export function App() {
 
   const soloVoice = (voiceKey: string) => {
     setActiveVoiceKeys(new Set([voiceKey]));
-    setActiveHands({ RH: true, LH: true });
   };
 
   const enableAllVoices = () => {
-    setActiveVoiceKeys(new Set(score.voices.map((v) => v.voiceKey)));
-    setActiveHands({ RH: true, LH: true });
+    setActiveVoiceKeys((prev) => {
+      const next = new Set(prev);
+      for (const v of visibleVoices) next.add(v.voiceKey);
+      return next;
+    });
   };
 
   // Heatmap click handler
@@ -1404,11 +1737,68 @@ export function App() {
     }
   };
 
-  // Compute expected & lookahead notes for the 61-key guide
+  // Compute expected, sustained (keep-holding), and lookahead notes for the 61-key guide
   const currentSlice = activeSlices[currentSliceIdx];
   const nextSlice = activeSlices[currentSliceIdx + 1];
   const expectedNotes: NoteEvent[] = currentSlice ? currentSlice.notes : [];
   const lookaheadNotes: NoteEvent[] = nextSlice ? nextSlice.notes : [];
+  const sustainedNotes = useMemo(() => {
+    if (!currentSlice) return [];
+    const attackMidis = new Set(currentSlice.notes.map((n) => n.midi));
+    return getSustainedNotesAtBeat(loopNotesActive, currentSlice.startBeat, attackMidis);
+  }, [currentSlice, loopNotesActive]);
+
+  const sustainedActiveMidis = useMemo(() => {
+    if (pedalHeldMidis.size === 0) return pressedMidis;
+    const merged = new Set(pressedMidis);
+    for (const m of pedalHeldMidis) merged.add(m);
+    return merged;
+  }, [pressedMidis, pedalHeldMidis]);
+
+  // Detect keys held down past their written duration ("↑ LIFT" cue after a 220ms legato grace)
+  const [overheldMidis, setOverheldMidis] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    if (!isPlaying || mode === 'listen' || pressedMidis.size === 0) {
+      setOverheldMidis((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+
+    const allowedMidis = new Set<number>();
+    for (const n of expectedNotes) allowedMidis.add(n.midi);
+    for (const n of sustainedNotes) allowedMidis.add(n.midi);
+    for (const m of noteProgress.holdingMidis) allowedMidis.add(m);
+    for (const m of wrongMidiFlash) allowedMidis.add(m);
+
+    const candidates = new Set<number>();
+    for (const m of pressedMidis) {
+      if (!allowedMidis.has(m)) candidates.add(m);
+    }
+
+    // Immediately drop any key that was released or became expected/sustained again
+    setOverheldMidis((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const m of prev) {
+        if (candidates.has(m)) next.add(m);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    if (candidates.size === 0) return;
+
+    // Gentle 220ms legato grace so normal finger transitions never flicker "LIFT"
+    const timer = window.setTimeout(() => {
+      setOverheldMidis(new Set(candidates));
+      if (modeRef.current === 'wait' && isPlayingRef.current) {
+        for (const m of candidates) {
+          waitOverheldKeysRef.current.add(`${sliceIdxRef.current}:${m}`);
+        }
+      }
+    }, 220);
+
+    return () => window.clearTimeout(timer);
+  }, [isPlaying, mode, pressedMidis, expectedNotes, sustainedNotes, noteProgress.holdingMidis, wrongMidiFlash]);
 
   const keyRange = KEY_RANGES[keyRangeKey];
 
@@ -1801,6 +2191,16 @@ export function App() {
               {waitPaced ? 'Paced Beats' : 'Instant Step'}
             </button>
           )}
+          {mode !== 'listen' && (
+            <button
+              type="button"
+              className={`btn btn-pill ${enforceSustainHold ? 'active' : ''}`}
+              onClick={() => setEnforceSustainHold((v) => !v)}
+              title="Hold Check: require sustained notes (whole/half/tied notes) to stay held by finger or sustain pedal while moving notes play against them"
+            >
+              Hold Check
+            </button>
+          )}
           {score.tempoEvents.length > 1 && (
             <button
               type="button"
@@ -1824,28 +2224,34 @@ export function App() {
 
       {/* Polyphonic Voice & Hint Controls Strip */}
       <section className="subcontrol-bar">
-        {/* Hand & Voice Filters (Essential for Ricercar a 6) */}
+        {/* Hand & Voice Filters (Single-Hand Mode + Polyphonic Voices) */}
         <div className="voice-controls">
           <span className="ctrl-label">
             <HandIcon size={13} /> Hands:
           </span>
           <button
             type="button"
-            className={`chip ${activeHands.RH ? 'chip-rh' : ''}`}
-            onClick={() =>
-              setActiveHands((h) => ({ ...h, RH: !h.RH || !h.LH }))
-            }
+            className={`chip ${handFilter === 'both' ? 'active' : ''}`}
+            onClick={() => selectHandFilter('both')}
+            title="Show and play both Right Hand & Left Hand staves"
           >
-            RH
+            Both
           </button>
           <button
             type="button"
-            className={`chip ${activeHands.LH ? 'chip-lh' : ''}`}
-            onClick={() =>
-              setActiveHands((h) => ({ ...h, LH: !h.LH || !h.RH }))
-            }
+            className={`chip ${handFilter === 'RH' ? 'chip-rh' : ''}`}
+            onClick={() => selectHandFilter('RH')}
+            title="Right Hand only — removes Left Hand from the sheet music and playback"
           >
-            LH
+            RH Only
+          </button>
+          <button
+            type="button"
+            className={`chip ${handFilter === 'LH' ? 'chip-lh' : ''}`}
+            onClick={() => selectHandFilter('LH')}
+            title="Left Hand only — removes Right Hand from the sheet music and playback"
+          >
+            LH Only
           </button>
 
           <span className="divider" />
@@ -1853,7 +2259,7 @@ export function App() {
           <span className="ctrl-label">
             <Layers size={13} /> Voices <span className="muted">(dbl-click solo)</span>:
           </span>
-          {score.voices.map((v) => {
+          {visibleVoices.map((v) => {
             const active = activeVoiceKeys.has(v.voiceKey);
             return (
               <button
@@ -1874,7 +2280,7 @@ export function App() {
               </button>
             );
           })}
-          {activeVoiceKeys.size < score.voices.length && (
+          {visibleVoices.some((v) => !activeVoiceKeys.has(v.voiceKey)) && (
             <button type="button" className="chip" onClick={enableAllVoices}>
               All
             </button>
@@ -2038,6 +2444,16 @@ export function App() {
               <Activity size={13} /> {liveTimingNote.text}
             </span>
           )}
+          {(sheetNoteMarks.length > 0 || sheetPhantomNotes.length > 0) && (
+            <button
+              type="button"
+              className="chip"
+              onClick={clearSheetFeedback}
+              title="Clear green/amber/red accuracy marks and phantom misplayed notes from the sheet music"
+            >
+              Clear Marks
+            </button>
+          )}
         </div>
 
         <div className="telemetry-right">
@@ -2055,10 +2471,10 @@ export function App() {
           {lastSummary && (
             <span
               className={`stat-chip score-badge ${lastSummary.passed ? 'passed' : 'retry'}`}
-              title={`Hits: ${lastSummary.hitCount}/${lastSummary.expectedCount} | Wrong: ${lastSummary.wrongNoteCount} | Avg timing: ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms`}
+              title={`Hits: ${lastSummary.hitCount}/${lastSummary.expectedCount} | Wrong: ${lastSummary.wrongNoteCount} | Hold: ${lastSummary.holdScore}% (${lastSummary.earlyReleaseCount} cut short · ${lastSummary.overheldCount} held too long)${lastSummary.mode === 'rhythm' ? ` | Avg timing: ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms` : ''}`}
             >
               Last Loop: <strong>{lastSummary.overallScore}%</strong> (Pitch{' '}
-              {lastSummary.pitchAccuracy}%
+              {lastSummary.pitchAccuracy}% · Hold {lastSummary.holdScore}%
               {lastSummary.mode === 'rhythm'
                 ? ` · Timing ${lastSummary.timingScore}% · ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms`
                 : ''}
@@ -2162,6 +2578,10 @@ export function App() {
           endMeasure={endMeasure}
           focusLoopOnly={focusLoopOnly}
           showScoreFingerings={showScoreFingerings}
+          handFilter={handFilter}
+          keyFifths={score.keySignature.fifths}
+          noteMarks={sheetNoteMarks}
+          phantomNotes={sheetPhantomNotes}
           zoom={zoom}
           cursorMeasureNumber={cursorPos.measure}
           cursorBeatInMeasure={cursorPos.beat}
@@ -2188,6 +2608,37 @@ export function App() {
                         .join(' + ')}`
                     : 'No active notes in selection'}
             </span>
+            {sustainedNotes.length > 0 && (
+              <span
+                className="muted small"
+                title="Sustained note(s) that started earlier and should keep ringing through this beat"
+              >
+                · Hold:{' '}
+                <strong
+                  style={{
+                    color: sustainedNotes.every((n) => sustainedActiveMidis.has(n.midi))
+                      ? '#34d399'
+                      : '#fbbf24',
+                  }}
+                >
+                  {sustainedNotes.map((n) => n.pitchName).join(' + ')}
+                </strong>
+              </span>
+            )}
+            {overheldMidis.size > 0 && (
+              <span
+                className="muted small"
+                title="Note(s) still held down past their written duration — release key(s)"
+              >
+                · Lift:{' '}
+                <strong style={{ color: '#fb923c' }}>
+                  {Array.from(overheldMidis)
+                    .sort((a, b) => a - b)
+                    .map((m) => midiToPitchName(m))
+                    .join(' + ')}
+                </strong>
+              </span>
+            )}
             {lookaheadNotes.length > 0 && (
               <span className="muted small">
                 → Next:{' '}
@@ -2219,7 +2670,10 @@ export function App() {
           minMidi={keyRange.minMidi}
           maxMidi={keyRange.maxMidi}
           activePressedMidis={pressedMidis}
+          sustainedActiveMidis={sustainedActiveMidis}
+          overheldMidis={overheldMidis}
           expectedNotes={expectedNotes}
+          sustainedNotes={sustainedNotes}
           lookaheadNotes={lookaheadNotes}
           wrongMidiFlash={wrongMidiFlash}
           correctMidiFlash={

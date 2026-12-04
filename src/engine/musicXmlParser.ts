@@ -4,6 +4,7 @@ import { analyzeDifficulty } from './difficultyAnalyzer';
 import {
   ChordSlice,
   Hand,
+  HandFilter,
   KeySignatureInfo,
   MeasureInfo,
   NoteEvent,
@@ -654,14 +655,471 @@ export function parseMusicXml(xmlText: string, explicitId?: string): ParsedScore
 }
 
 /**
+ * Filters an already-parsed MusicXML Document in place so only the requested
+ * single hand ('RH' or 'LH') remains in the engraved score.
+ * - Grand-staff single-part scores: removes the other staff & clef, sets <staves>1</staves>,
+ *   rewrites kept notes/directions to staff 1, and reconstructs exact <backup>/<forward>
+ *   timelines per kept voice so beats and measure numbers stay 100% aligned.
+ * - Multi-part open scores: removes parts (and <score-part> declarations) of the other hand.
+ */
+function filterDocToSingleHand(doc: Document, hand: Hand): void {
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part'));
+  if (parts.length === 0) return;
+
+  // Multi-part score (e.g., open-score counterpoint): remove non-target parts
+  if (parts.length > 1) {
+    const splitIdx = Math.ceil(parts.length / 2);
+    const removedPartIds = new Set<string>();
+    for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+      const partHand: Hand = pIdx < splitIdx ? 'RH' : 'LH';
+      if (partHand !== hand) {
+        const pid = parts[pIdx].getAttribute('id');
+        if (pid) removedPartIds.add(pid);
+        parts[pIdx].parentElement?.removeChild(parts[pIdx]);
+      }
+    }
+    if (removedPartIds.size > 0) {
+      const scoreParts = Array.from(doc.querySelectorAll('score-partwise > part-list > score-part'));
+      for (const sp of scoreParts) {
+        const pid = sp.getAttribute('id');
+        if (pid && removedPartIds.has(pid)) {
+          sp.parentElement?.removeChild(sp);
+        }
+      }
+    }
+    return;
+  }
+
+  // Single-part score: only prune if it actually has >= 2 staves
+  const partEl = parts[0];
+  const hasMultiStaff = Array.from(partEl.querySelectorAll('attributes > staves')).some(
+    (el) => (parseInt(el.textContent?.trim() ?? '1', 10) || 1) >= 2,
+  );
+  if (!hasMultiStaff) return;
+
+  const targetStaff = hand === 'RH' ? 1 : 2;
+  const partMeasures = Array.from(partEl.children).filter((c) => c.tagName === 'measure');
+
+  let divisions = 1;
+  let currentBeats = 4;
+  let currentBeatType = 4;
+
+  interface TimedElement {
+    startDivs: number;
+    el: Element;
+  }
+  interface TimedNote {
+    startDivs: number;
+    durDivs: number;
+    isChord: boolean;
+    isGrace: boolean;
+    el: Element;
+  }
+
+  for (const mEl of partMeasures) {
+    const startItems: Element[] = [];
+    const endBarlines: Element[] = [];
+    const timedMeta: TimedElement[] = []; // mid-measure attributes & directions
+    const voiceBuckets = new Map<string, TimedNote[]>();
+    const voiceOrder: string[] = [];
+
+    let cursorDivs = 0;
+    let lastNonChordStartDivs = 0;
+
+    const children = Array.from(mEl.children);
+    for (const child of children) {
+      const tag = child.tagName;
+
+      if (tag === 'attributes') {
+        const divText = getDirectChildText(child, 'divisions');
+        if (divText) {
+          const d = parseFloat(divText);
+          if (Number.isFinite(d) && d > 0) divisions = d;
+        }
+        const timeEl = getDirectChild(child, 'time');
+        if (timeEl) {
+          const b = parseInt(getDirectChildText(timeEl, 'beats') ?? '', 10);
+          const bt = parseInt(getDirectChildText(timeEl, 'beat-type') ?? '', 10);
+          if (Number.isFinite(b) && b > 0 && Number.isFinite(bt) && bt > 0) {
+            currentBeats = b;
+            currentBeatType = bt;
+          }
+        }
+
+        // Collapse <staves>2</staves> -> <staves>1</staves>
+        const stavesEl = getDirectChild(child, 'staves');
+        if (stavesEl) {
+          stavesEl.textContent = '1';
+        }
+
+        // Keep only the target staff's <clef> and renumber to "1"
+        const clefs = Array.from(child.children).filter((c) => c.tagName === 'clef');
+        for (const clef of clefs) {
+          const numAttr = clef.getAttribute('number');
+          const clefStaff = numAttr ? parseInt(numAttr, 10) || 1 : 1;
+          if (clefStaff !== targetStaff) {
+            child.removeChild(clef);
+          } else {
+            clef.setAttribute('number', '1');
+          }
+        }
+
+        // Filter any staff-details for the removed staff
+        const staffDetails = Array.from(child.children).filter((c) => c.tagName === 'staff-details');
+        for (const sd of staffDetails) {
+          const numAttr = sd.getAttribute('number');
+          const sdStaff = numAttr ? parseInt(numAttr, 10) || 1 : 1;
+          if (sdStaff !== targetStaff) {
+            child.removeChild(sd);
+          } else if (numAttr) {
+            sd.setAttribute('number', '1');
+          }
+        }
+
+        // Only keep <attributes> if it still has meaningful children
+        if (child.children.length > 0) {
+          if (cursorDivs === 0) {
+            startItems.push(child);
+          } else {
+            timedMeta.push({ startDivs: cursorDivs, el: child });
+          }
+        }
+      } else if (tag === 'print') {
+        const layouts = Array.from(child.children).filter((c) => c.tagName === 'staff-layout');
+        for (const sl of layouts) {
+          const numAttr = sl.getAttribute('number');
+          const slStaff = numAttr ? parseInt(numAttr, 10) || 1 : 1;
+          if (slStaff !== targetStaff) {
+            child.removeChild(sl);
+          } else if (numAttr) {
+            sl.setAttribute('number', '1');
+          }
+        }
+        startItems.push(child);
+      } else if (tag === 'barline') {
+        if (child.getAttribute('location') === 'left') {
+          startItems.push(child);
+        } else {
+          endBarlines.push(child);
+        }
+      } else if (tag === 'direction') {
+        const staffEl = getDirectChild(child, 'staff');
+        const dirStaff = staffEl ? parseInt(staffEl.textContent?.trim() ?? '1', 10) || 1 : null;
+        // Always keep piece-wide expressive/tempo directions (Largo, stretto, metronome, dynamics)
+        const isGlobalExpression = Boolean(
+          child.querySelector('sound[tempo], direction-type > metronome, direction-type > words, direction-type > rehearsal, direction-type > dynamics'),
+        );
+        if (isGlobalExpression || dirStaff === null || dirStaff === targetStaff) {
+          if (staffEl) staffEl.textContent = '1';
+          timedMeta.push({ startDivs: cursorDivs, el: child });
+        }
+      } else if (tag === 'sound') {
+        timedMeta.push({ startDivs: cursorDivs, el: child });
+      } else if (tag === 'backup') {
+        const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+        cursorDivs = Math.max(0, cursorDivs - dur);
+        lastNonChordStartDivs = cursorDivs;
+      } else if (tag === 'forward') {
+        const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+        cursorDivs += dur;
+        lastNonChordStartDivs = cursorDivs;
+      } else if (tag === 'note') {
+        const isGrace = Boolean(getDirectChild(child, 'grace'));
+        const isChord = Boolean(getDirectChild(child, 'chord'));
+        const durDivs = isGrace ? 0 : parseFloat(getDirectChildText(child, 'duration') ?? '0');
+        const noteStartDivs = isChord ? lastNonChordStartDivs : cursorDivs;
+
+        if (!isChord && !isGrace) {
+          lastNonChordStartDivs = cursorDivs;
+          cursorDivs += durDivs;
+        }
+
+        const staffEl = getDirectChild(child, 'staff');
+        const noteStaff = staffEl ? parseInt(staffEl.textContent?.trim() ?? '1', 10) || 1 : 1;
+        if (noteStaff !== targetStaff) continue;
+
+        if (staffEl) staffEl.textContent = '1';
+        const voiceRaw = getDirectChildText(child, 'voice') ?? '1';
+        let bucket = voiceBuckets.get(voiceRaw);
+        if (!bucket) {
+          bucket = [];
+          voiceBuckets.set(voiceRaw, bucket);
+          voiceOrder.push(voiceRaw);
+        }
+        bucket.push({
+          startDivs: noteStartDivs,
+          durDivs,
+          isChord,
+          isGrace,
+          el: child,
+        });
+      }
+    }
+
+    // Clear and re-emit clean single-staff measure children
+    while (mEl.firstChild) {
+      mEl.removeChild(mEl.firstChild);
+    }
+
+    for (const el of startItems) {
+      mEl.appendChild(el);
+    }
+
+    // Sort timed directions/mid-measure attributes by startDivs (stable)
+    timedMeta.sort((a, b) => a.startDivs - b.startDivs);
+    let metaIdx = 0;
+
+    if (voiceOrder.length === 0) {
+      // No notes or rests on targetStaff in this measure -> emit a clean whole-measure rest
+      for (const m of timedMeta) {
+        mEl.appendChild(m.el);
+      }
+      const measureTotalDivs = Math.max(
+        1,
+        Math.round(divisions * currentBeats * (4 / Math.max(1, currentBeatType))),
+      );
+      const restNote = doc.createElement('note');
+      const restTag = doc.createElement('rest');
+      restTag.setAttribute('measure', 'yes');
+      restNote.appendChild(restTag);
+      const durEl = doc.createElement('duration');
+      durEl.textContent = String(measureTotalDivs);
+      restNote.appendChild(durEl);
+      const voiceEl = doc.createElement('voice');
+      voiceEl.textContent = '1';
+      restNote.appendChild(voiceEl);
+      const staffEl = doc.createElement('staff');
+      staffEl.textContent = '1';
+      restNote.appendChild(staffEl);
+      mEl.appendChild(restNote);
+    } else {
+      let prevVoiceCursor = 0;
+      for (let vIdx = 0; vIdx < voiceOrder.length; vIdx++) {
+        const items = voiceBuckets.get(voiceOrder[vIdx])!;
+        if (vIdx > 0 && prevVoiceCursor > 0) {
+          const backupEl = doc.createElement('backup');
+          const durEl = doc.createElement('duration');
+          durEl.textContent = String(Math.round(prevVoiceCursor));
+          backupEl.appendChild(durEl);
+          mEl.appendChild(backupEl);
+        }
+
+        let vCursor = 0;
+        let lastEmittedStartDivs: number | null = null;
+        for (const item of items) {
+          // If a cross-staff chord lost its base note on the other staff, promote this note
+          let effectiveIsChord = item.isChord;
+          if (
+            effectiveIsChord &&
+            (lastEmittedStartDivs === null || Math.abs(lastEmittedStartDivs - item.startDivs) > 1e-3)
+          ) {
+            const chordTag = getDirectChild(item.el, 'chord');
+            if (chordTag) item.el.removeChild(chordTag);
+            effectiveIsChord = false;
+          }
+
+          // On the primary kept voice, interleave directions at their exact beat offsets
+          if (vIdx === 0) {
+            while (metaIdx < timedMeta.length && timedMeta[metaIdx].startDivs <= item.startDivs + 1e-3) {
+              mEl.appendChild(timedMeta[metaIdx].el);
+              metaIdx++;
+            }
+          }
+
+          if (!effectiveIsChord && !item.isGrace && item.startDivs > vCursor + 1e-3) {
+            const gap = Math.round(item.startDivs - vCursor);
+            if (gap > 0) {
+              const fwdEl = doc.createElement('forward');
+              const durEl = doc.createElement('duration');
+              durEl.textContent = String(gap);
+              fwdEl.appendChild(durEl);
+              mEl.appendChild(fwdEl);
+              vCursor += gap;
+            }
+          }
+
+          mEl.appendChild(item.el);
+          if (!effectiveIsChord && !item.isGrace) {
+            lastEmittedStartDivs = item.startDivs;
+            vCursor = item.startDivs + item.durDivs;
+          }
+        }
+
+        if (vIdx === 0) {
+          while (metaIdx < timedMeta.length) {
+            mEl.appendChild(timedMeta[metaIdx].el);
+            metaIdx++;
+          }
+        }
+        prevVoiceCursor = vCursor;
+      }
+    }
+
+    for (const bl of endBarlines) {
+      mEl.appendChild(bl);
+    }
+  }
+}
+
+const BINARY_BEAT_UNITS = [4, 2, 1, 0.5, 0.25, 0.125, 0.0625];
+
+function isBinaryBeatDuration(beats: number): boolean {
+  if (beats <= 0) return false;
+  for (const unit of BINARY_BEAT_UNITS) {
+    if (Math.abs(beats - unit) < 1e-3) return true;
+  }
+  return false;
+}
+
+/**
+ * Ensures every <time-modification> tuplet run has explicit
+ * <notations><tuplet type="start|stop" number="1"/></notations> tags.
+ * OSMD requires explicit <tuplet> notation tags to create VexFlow Tuplets;
+ * without them, VexFlow lays out triplet eighths as uncompressed eighths
+ * (4.5 beats in a 3/4 bar), causing bar overflow and out-of-order cursor jumps.
+ */
+function ensureTupletNotations(doc: Document): void {
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part'));
+  const beamableTypes = new Set(['eighth', '16th', '32nd', '64th']);
+
+  for (const partEl of parts) {
+    const partMeasures = Array.from(partEl.children).filter((c) => c.tagName === 'measure');
+    let divisions = 1;
+
+    for (const mEl of partMeasures) {
+      for (const child of Array.from(mEl.children)) {
+        if (child.tagName === 'attributes') {
+          const divText = getDirectChildText(child, 'divisions');
+          if (divText) {
+            const d = parseFloat(divText);
+            if (Number.isFinite(d) && d > 0) divisions = d;
+          }
+        }
+      }
+
+      // Group non-chord, non-grace notes by voice
+      const voiceNotes = new Map<string, Element[]>();
+      for (const child of Array.from(mEl.children)) {
+        if (child.tagName !== 'note') continue;
+        if (getDirectChild(child, 'chord') || getDirectChild(child, 'grace')) continue;
+        const voice = getDirectChildText(child, 'voice') ?? '1';
+        let list = voiceNotes.get(voice);
+        if (!list) {
+          list = [];
+          voiceNotes.set(voice, list);
+        }
+        list.push(child);
+      }
+
+      const attachTuplet = (group: Element[]) => {
+        if (group.length < 2) return;
+        const addTag = (noteEl: Element, type: 'start' | 'stop') => {
+          let notations = getDirectChild(noteEl, 'notations');
+          if (!notations) {
+            notations = doc.createElement('notations');
+            noteEl.appendChild(notations);
+          }
+          const tup = doc.createElement('tuplet');
+          tup.setAttribute('type', type);
+          tup.setAttribute('number', '1');
+          notations.appendChild(tup);
+        };
+        addTag(group[0], 'start');
+        addTag(group[group.length - 1], 'stop');
+
+        // Also beam contiguous pitched short notes within the tuplet if none are beamed yet
+        const alreadyBeamed = group.some((n) => Boolean(getDirectChild(n, 'beam')));
+        if (!alreadyBeamed) {
+          const beamableIndices: number[] = [];
+          for (let i = 0; i < group.length; i++) {
+            const n = group[i];
+            const isRest = Boolean(getDirectChild(n, 'rest'));
+            const nType = getDirectChildText(n, 'type') ?? '';
+            if (!isRest && beamableTypes.has(nType)) {
+              beamableIndices.push(i);
+            }
+          }
+          if (beamableIndices.length >= 2) {
+            const contiguous =
+              beamableIndices[beamableIndices.length - 1] - beamableIndices[0] + 1 ===
+              beamableIndices.length;
+            if (contiguous) {
+              for (let k = 0; k < beamableIndices.length; k++) {
+                const n = group[beamableIndices[k]];
+                const beamEl = doc.createElement('beam');
+                beamEl.setAttribute('number', '1');
+                beamEl.textContent =
+                  k === 0 ? 'begin' : k === beamableIndices.length - 1 ? 'end' : 'continue';
+                const notations = getDirectChild(n, 'notations');
+                if (notations) {
+                  n.insertBefore(beamEl, notations);
+                } else {
+                  n.appendChild(beamEl);
+                }
+              }
+            }
+          }
+        }
+      };
+
+      for (const notesInVoice of voiceNotes.values()) {
+        // Skip voices in this measure that already have explicit <notations><tuplet> tags
+        if (notesInVoice.some((n) => Boolean(n.querySelector('notations > tuplet')))) {
+          continue;
+        }
+
+        let group: Element[] = [];
+        let groupDur = 0;
+        let groupKey = '';
+
+        const flushGroup = () => {
+          if (group.length >= 2) {
+            attachTuplet(group);
+          }
+          group = [];
+          groupDur = 0;
+          groupKey = '';
+        };
+
+        for (const noteEl of notesInVoice) {
+          const tm = getDirectChild(noteEl, 'time-modification');
+          if (!tm) {
+            flushGroup();
+            continue;
+          }
+          const act = getDirectChildText(tm, 'actual-notes') ?? '3';
+          const norm = getDirectChildText(tm, 'normal-notes') ?? '2';
+          const key = `${act}:${norm}`;
+          const dur = parseFloat(getDirectChildText(noteEl, 'duration') ?? '0');
+
+          if (group.length > 0 && groupKey !== key) {
+            flushGroup();
+          }
+
+          groupKey = key;
+          group.push(noteEl);
+          groupDur += dur;
+
+          if (group.length >= 2 && isBinaryBeatDuration(groupDur / Math.max(1, divisions))) {
+            flushGroup();
+          }
+        }
+        flushGroup();
+      }
+    }
+  }
+}
+
+/**
  * Produces a display-ready MusicXML string with fingerings injected (or stripped)
  * on every pitched, non-tied-continuation note, placed cleanly above each staff
  * so OSMD stacks chord fingerings vertically above each clef.
+ * When `handFilter` is 'RH' or 'LH', also removes the other hand's staff/parts from the score.
  */
 export function buildSheetXmlWithFingerings(
   xmlText: string,
   notes: NoteEvent[],
-  options: { showOnScore: boolean; includeAuto: boolean },
+  options: { showOnScore: boolean; includeAuto: boolean; handFilter?: HandFilter },
 ): string {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
@@ -763,6 +1221,14 @@ export function buildSheetXmlWithFingerings(
     }
   }
 
+  // Prune to single hand if requested (AFTER fingering injection so note indices match!)
+  if (options.handFilter === 'RH' || options.handFilter === 'LH') {
+    filterDocToSingleHand(doc, options.handFilter);
+  }
+
+  // Ensure all <time-modification> tuplets have explicit <notations><tuplet> tags for OSMD/VexFlow
+  ensureTupletNotations(doc);
+
   return new XMLSerializer().serializeToString(doc);
 }
 
@@ -809,4 +1275,30 @@ export function buildChordSlices(
   }
 
   return slices;
+}
+
+/**
+ * Returns active notes that started BEFORE `beat` and are still sounding THROUGH `beat`
+ * (e.g., a whole note in LH while quarter notes move in RH, or a tied note held across barlines).
+ * Notes ending right at `beat` (within `eps`) or re-attacked at `beat` are excluded.
+ */
+export function getSustainedNotesAtBeat(
+  notes: NoteEvent[],
+  beat: number,
+  attackMidis?: Set<number>,
+  eps = 0.04,
+): NoteEvent[] {
+  const byMidi = new Map<number, NoteEvent>();
+  for (const n of notes) {
+    if (n.isTiedContinuation) continue;
+    if (n.startBeat < beat - eps && n.startBeat + n.soundingDurationBeats > beat + eps) {
+      if (attackMidis && attackMidis.has(n.midi)) continue;
+      // Keep the most recently started sustained instance of this pitch
+      const prev = byMidi.get(n.midi);
+      if (!prev || n.startBeat > prev.startBeat) {
+        byMidi.set(n.midi, n);
+      }
+    }
+  }
+  return Array.from(byMidi.values());
 }
