@@ -1111,6 +1111,113 @@ function ensureTupletNotations(doc: Document): void {
 }
 
 /**
+ * Merges co-located tempo `<words>` + `<metronome>` markings (e.g. "Adagio sostenuto" + "♩ = 56")
+ * into one clean single-line tempo label and separates co-located `<words>` + `<dynamics>`
+ * so OSMD never draws two expression directions directly on top of each other.
+ */
+function cleanOverlappingDirections(doc: Document): void {
+  const BEAT_UNIT_GLYPH: Record<string, string> = {
+    whole: '𝅝',
+    half: '𝅗𝅥',
+    quarter: '♩',
+    eighth: '♪',
+    '16th': '𝅘𝅥𝅯',
+  };
+
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part'));
+  for (const part of parts) {
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    for (const mEl of measures) {
+      // Group <direction> children by approximate musical position (count of non-chord notes elapsed)
+      let posKey = 0;
+      const directionsByPos = new Map<number, Element[]>();
+      for (const child of Array.from(mEl.children)) {
+        if (child.tagName === 'note' && !getDirectChild(child, 'chord') && !getDirectChild(child, 'grace')) {
+          posKey++;
+        } else if (child.tagName === 'backup') {
+          posKey = Math.max(0, posKey - 1);
+        } else if (child.tagName === 'direction') {
+          const arr = directionsByPos.get(posKey);
+          if (arr) arr.push(child);
+          else directionsByPos.set(posKey, [child]);
+        }
+      }
+
+      for (const dirs of directionsByPos.values()) {
+        // 1. Merge co-located above-staff <words> + <metronome> into one readable tempo heading
+        let wordsEl: Element | null = null;
+        const metronomeDirs: Array<{ dir: Element; dt: Element; metro: Element }> = [];
+
+        for (const dir of dirs) {
+          const placement = (dir.getAttribute('placement') ?? 'above').toLowerCase();
+          for (const dt of Array.from(dir.children).filter((c) => c.tagName === 'direction-type')) {
+            const w = getDirectChild(dt, 'words');
+            if (w && placement !== 'below' && (w.textContent ?? '').trim().length > 0 && !wordsEl) {
+              wordsEl = w;
+            }
+            const metro = getDirectChild(dt, 'metronome');
+            if (metro) {
+              metronomeDirs.push({ dir, dt, metro });
+            }
+          }
+        }
+
+        if (wordsEl && metronomeDirs.length > 0) {
+          const firstMetro = metronomeDirs[0].metro;
+          const unit = (getDirectChildText(firstMetro, 'beat-unit') ?? 'quarter').trim().toLowerCase();
+          const hasDot = Boolean(getDirectChild(firstMetro, 'beat-unit-dot'));
+          const perMin = (getDirectChildText(firstMetro, 'per-minute') ?? '').trim();
+          const curText = (wordsEl.textContent ?? '').trim();
+
+          if (perMin && !curText.includes('=')) {
+            const glyph = BEAT_UNIT_GLYPH[unit] ?? '♩';
+            wordsEl.textContent = `${curText} (${glyph}${hasDot ? '.' : ''} = ${perMin})`;
+          }
+
+          // Remove redundant <metronome> graphic elements so they don't overlap the merged text
+          for (const { dir, dt } of metronomeDirs) {
+            dt.parentElement?.removeChild(dt);
+            const remainingTypes = Array.from(dir.children).filter(
+              (c) => c.tagName === 'direction-type',
+            );
+            if (remainingTypes.length === 0) {
+              dir.parentElement?.removeChild(dir);
+            }
+          }
+        }
+
+        // 2. Deduplicate / separate <words> + <dynamics> sharing the exact same <direction>
+        for (const dir of dirs) {
+          if (!dir.parentElement) continue;
+          const dts = Array.from(dir.children).filter((c) => c.tagName === 'direction-type');
+          const wordsDt = dts.find((dt) => Boolean(getDirectChild(dt, 'words')));
+          const dynDt = dts.find((dt) => Boolean(getDirectChild(dt, 'dynamics')));
+          if (!wordsDt || !dynDt) continue;
+
+          const wordsNode = getDirectChild(wordsDt, 'words');
+          const dynNode = getDirectChild(dynDt, 'dynamics');
+          const wordsText = (wordsNode?.textContent ?? '').trim();
+          const dynTag = dynNode?.children[0]?.tagName?.toLowerCase() ?? '';
+
+          // If the expression text already names the exact dynamic (e.g. "sempre pp e senza sordino"),
+          // remove the redundant stacked dynamic glyph so it doesn't collide with the italic text.
+          if (
+            dynTag &&
+            wordsText &&
+            new RegExp(`(^|\\s)${dynTag}(\\s|$)`, 'i').test(wordsText)
+          ) {
+            dynDt.parentElement?.removeChild(dynDt);
+          } else if (wordsNode && !wordsNode.getAttribute('relative-x')) {
+            // Otherwise nudge the expression text slightly right of the dynamic symbol
+            wordsNode.setAttribute('relative-x', '22');
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
  * Produces a display-ready MusicXML string with fingerings injected (or stripped)
  * on every pitched, non-tied-continuation note, placed cleanly above each staff
  * so OSMD stacks chord fingerings vertically above each clef.
@@ -1228,6 +1335,9 @@ export function buildSheetXmlWithFingerings(
 
   // Ensure all <time-modification> tuplets have explicit <notations><tuplet> tags for OSMD/VexFlow
   ensureTupletNotations(doc);
+
+  // Merge co-located tempo words + metronome markings and separate stacked expression/dynamics
+  cleanOverlappingDirections(doc);
 
   return new XMLSerializer().serializeToString(doc);
 }

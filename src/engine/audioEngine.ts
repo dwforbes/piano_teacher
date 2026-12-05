@@ -1,10 +1,21 @@
-import { CacheStorage, ElectricPiano, Soundfont, SplendidGrandPiano } from 'smplr';
+import { CacheStorage, ElectricPiano, Soundfont, SplendidGrandPiano, Versilian } from 'smplr';
 
 export type SoundInstrumentId =
   | 'synth_piano'
   | 'synth_harpsichord'
   | 'grand_piano'
+  | 'steinway_b'
+  | 'kawai_grand'
+  | 'knight_upright'
+  | 'yamaha_upright'
+  | 'honkytonk_piano'
+  | 'harpsichord_flemish_full'
+  | 'harpsichord_flemish_8'
+  | 'harpsichord_french'
+  | 'harpsichord_italian'
+  | 'harpsichord_english_lute'
   | 'harpsichord'
+  | 'renaissance_organ'
   | 'church_organ'
   | 'reed_organ'
   | 'clavinet'
@@ -15,21 +26,60 @@ export type SoundInstrumentId =
 export interface InstrumentOption {
   id: SoundInstrumentId;
   label: string;
-  group: 'Instant (Offline)' | 'Baroque & Keyboard' | 'Ensemble & Keys';
+  group: 'Acoustic Pianos' | 'Historic Harpsichords' | 'Organs & Ensemble' | 'Instant (Offline)';
 }
 
 export const INSTRUMENT_OPTIONS: InstrumentOption[] = [
+  // Acoustic Pianos
+  { id: 'grand_piano', label: 'Concert Grand Piano (Splendid)', group: 'Acoustic Pianos' },
+  { id: 'steinway_b', label: 'Steinway Model B Grand', group: 'Acoustic Pianos' },
+  { id: 'kawai_grand', label: 'Kawai Grand Piano', group: 'Acoustic Pianos' },
+  { id: 'knight_upright', label: 'Knight Upright Piano', group: 'Acoustic Pianos' },
+  { id: 'yamaha_upright', label: 'Yamaha Upright Piano', group: 'Acoustic Pianos' },
+  { id: 'honkytonk_piano', label: 'Honky-Tonk Piano', group: 'Acoustic Pianos' },
+  // Historic Harpsichords
+  {
+    id: 'harpsichord_flemish_full',
+    label: 'Flemish Harpsichord (Full)',
+    group: 'Historic Harpsichords',
+  },
+  {
+    id: 'harpsichord_flemish_8',
+    label: "Flemish Harpsichord (8' Single)",
+    group: 'Historic Harpsichords',
+  },
+  { id: 'harpsichord_french', label: 'French Harpsichord', group: 'Historic Harpsichords' },
+  { id: 'harpsichord_italian', label: 'Italian Harpsichord', group: 'Historic Harpsichords' },
+  {
+    id: 'harpsichord_english_lute',
+    label: 'English Harpsichord (Lute Stop)',
+    group: 'Historic Harpsichords',
+  },
+  { id: 'harpsichord', label: 'Harpsichord (Soundfont)', group: 'Historic Harpsichords' },
+  // Organs & Ensemble
+  { id: 'renaissance_organ', label: 'Renaissance Positive Organ', group: 'Organs & Ensemble' },
+  { id: 'church_organ', label: 'Church Pipe Organ', group: 'Organs & Ensemble' },
+  { id: 'reed_organ', label: 'Reed Organ', group: 'Organs & Ensemble' },
+  { id: 'clavinet', label: 'Clavinet', group: 'Organs & Ensemble' },
+  { id: 'electric_piano', label: 'Electric Piano (EP200)', group: 'Organs & Ensemble' },
+  { id: 'celesta', label: 'Celesta', group: 'Organs & Ensemble' },
+  { id: 'strings', label: 'String Ensemble', group: 'Organs & Ensemble' },
+  // Instant (Offline)
   { id: 'synth_piano', label: 'Instant Piano (Synth)', group: 'Instant (Offline)' },
   { id: 'synth_harpsichord', label: 'Instant Harpsichord (Synth)', group: 'Instant (Offline)' },
-  { id: 'grand_piano', label: 'Concert Grand Piano', group: 'Baroque & Keyboard' },
-  { id: 'harpsichord', label: 'Harpsichord (Baroque)', group: 'Baroque & Keyboard' },
-  { id: 'church_organ', label: 'Church Pipe Organ', group: 'Baroque & Keyboard' },
-  { id: 'reed_organ', label: 'Reed Organ', group: 'Baroque & Keyboard' },
-  { id: 'clavinet', label: 'Clavinet', group: 'Baroque & Keyboard' },
-  { id: 'electric_piano', label: 'Electric Piano (EP200)', group: 'Ensemble & Keys' },
-  { id: 'celesta', label: 'Celesta', group: 'Ensemble & Keys' },
-  { id: 'strings', label: 'String Ensemble', group: 'Ensemble & Keys' },
 ];
+
+/** Harpsichords and pipe/positive organs have mechanically consistent touch dynamics */
+const FIXED_DYNAMICS_INSTRUMENTS = new Set<SoundInstrumentId>([
+  'harpsichord_flemish_full',
+  'harpsichord_flemish_8',
+  'harpsichord_french',
+  'harpsichord_italian',
+  'harpsichord_english_lute',
+  'harpsichord',
+  'renaissance_organ',
+  'church_organ',
+]);
 
 interface ActiveVoice {
   stop: (releaseSec?: number) => void;
@@ -190,7 +240,32 @@ export class PianoAudioEngine {
       };
     }
 
+    const versilianMap: Partial<Record<SoundInstrumentId, string>> = {
+      steinway_b: 'Chordophones/Zithers/Grand Piano, Steinway B',
+      kawai_grand: 'Chordophones/Zithers/Grand Piano, Kawai',
+      knight_upright: 'Chordophones/Zithers/Upright Piano, Knight',
+      yamaha_upright: 'Chordophones/Zithers/Upright Piano, Yamaha',
+      harpsichord_flemish_full: 'Chordophones/Zithers/Harpsichord, Flemish - Full',
+      harpsichord_flemish_8: "Chordophones/Zithers/Harpsichord, Flemish - 8'",
+      harpsichord_french: 'Chordophones/Zithers/Harpsichord, French',
+      harpsichord_italian: 'Chordophones/Zithers/Harpsichord, Italian',
+      harpsichord_english_lute: 'Chordophones/Zithers/Harpsichord, English - Lute',
+      renaissance_organ: 'Aerophones/Edge-blown Aerophones/Renaissance Organ - Full',
+    };
+
+    const vcslInstrument = versilianMap[id];
+    if (vcslInstrument) {
+      const vcsl = new Versilian(ctx, {
+        instrument: vcslInstrument,
+        destination,
+        storage,
+      });
+      await vcsl.load;
+      return vcsl;
+    }
+
     const soundfontMap: Record<string, { instrument: string; loop: boolean }> = {
+      honkytonk_piano: { instrument: 'honkytonk_piano', loop: false },
       harpsichord: { instrument: 'harpsichord', loop: false },
       church_organ: { instrument: 'church_organ', loop: true },
       reed_organ: { instrument: 'reed_organ', loop: true },
@@ -241,11 +316,10 @@ export class PianoAudioEngine {
 
     const sampled = this.loadedPlayers.get(this.currentInstrument);
     if (sampled) {
-      // Harpsichord & pipe organ have naturally consistent touch dynamics
-      const effectiveVel =
-        this.currentInstrument === 'harpsichord' || this.currentInstrument === 'church_organ'
-          ? Math.max(0.72, velocity)
-          : velocity;
+      // Harpsichords & pipe/positive organs have naturally consistent touch dynamics
+      const effectiveVel = FIXED_DYNAMICS_INSTRUMENTS.has(this.currentInstrument)
+        ? Math.max(0.72, velocity)
+        : velocity;
       const stopFn = sampled.start({
         note: midi,
         velocity: Math.round(Math.max(18, Math.min(127, effectiveVel * 127))),

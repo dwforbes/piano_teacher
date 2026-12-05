@@ -5,6 +5,7 @@ export interface UserSettings {
   instrumentId: SoundInstrumentId;
   mode: PracticeMode;
   handFilter: HandFilter;
+  loopRepeat: boolean;
   focusLoopOnly: boolean;
   tempoPercent: number;
   metronomeOn: boolean;
@@ -24,6 +25,7 @@ export interface UserSettings {
   showKeySigMarks: boolean;
   showAutoFingering: boolean;
   showScoreFingerings: boolean;
+  showChordHints: boolean;
   zoom: number;
   selectedStarterId: string;
 }
@@ -32,6 +34,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   instrumentId: 'synth_piano',
   mode: 'wait',
   handFilter: 'both',
+  loopRepeat: false,
   focusLoopOnly: true,
   tempoPercent: 65,
   metronomeOn: true,
@@ -51,6 +54,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   showKeySigMarks: true,
   showAutoFingering: true,
   showScoreFingerings: true,
+  showChordHints: true,
   zoom: 0.95,
   selectedStarterId: 'starter_ode_to_joy',
 };
@@ -83,6 +87,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.handFilter === 'string' && VALID_HAND_FILTERS.has(parsed.handFilter)
           ? (parsed.handFilter as HandFilter)
           : DEFAULT_USER_SETTINGS.handFilter,
+      loopRepeat:
+        typeof parsed.loopRepeat === 'boolean'
+          ? parsed.loopRepeat
+          : DEFAULT_USER_SETTINGS.loopRepeat,
       focusLoopOnly:
         typeof parsed.focusLoopOnly === 'boolean'
           ? parsed.focusLoopOnly
@@ -159,6 +167,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.showScoreFingerings === 'boolean'
           ? parsed.showScoreFingerings
           : DEFAULT_USER_SETTINGS.showScoreFingerings,
+      showChordHints:
+        typeof parsed.showChordHints === 'boolean'
+          ? parsed.showChordHints
+          : DEFAULT_USER_SETTINGS.showChordHints,
       zoom:
         typeof parsed.zoom === 'number' && parsed.zoom >= 0.6 && parsed.zoom <= 1.5
           ? parsed.zoom

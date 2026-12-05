@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
+import { ChordSpan } from '../engine/chordAnalyzer';
 import {
   Hand,
   HandFilter,
@@ -79,6 +80,8 @@ interface SheetMusicViewerProps {
   endMeasure: number;
   focusLoopOnly: boolean;
   showScoreFingerings: boolean;
+  showChordHints: boolean;
+  chordSpans: ChordSpan[];
   handFilter: HandFilter;
   keyFifths: number;
   noteMarks: SheetNoteMark[];
@@ -87,6 +90,116 @@ interface SheetMusicViewerProps {
   cursorMeasureNumber: number | null;
   cursorBeatInMeasure: number;
   isPlaying: boolean;
+  /** Called when the user clicks any note/beat on the rendered sheet music */
+  onSeekToPosition?: (measureNumber: number, beatInMeasure: number) => void;
+}
+
+interface ClickableNoteTarget {
+  svg: SVGSVGElement;
+  measureNumber: number;
+  beatInMeasure: number;
+  cx: number;
+  topY: number;
+  bottomY: number;
+}
+
+/**
+ * Indexes the exact SVG bounding coordinates of every rendered note/beat column
+ * across all visible measures so clicking anywhere on a note snaps the play marker there.
+ */
+function collectClickableNoteTargets(
+  osmd: OpenSheetMusicDisplay,
+  visibleRange?: { start: number; end: number } | null,
+): ClickableNoteTarget[] {
+  const targets: ClickableNoteTarget[] = [];
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        getVFStave?: () => {
+          getYForLine?: (line: number) => number;
+          getNoteStartX?: () => number;
+          getNoteEndX?: () => number;
+        };
+        staffEntries?: Array<{
+          relInMeasureTimestamp?: { RealValue?: number };
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return targets;
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow) || measureRow.length === 0) continue;
+    const firstValid = measureRow.find((m) => m && typeof m.MeasureNumber === 'number');
+    if (!firstValid || typeof firstValid.MeasureNumber !== 'number') continue;
+    const mNum = firstValid.MeasureNumber;
+    if (visibleRange && (mNum < visibleRange.start || mNum > visibleRange.end)) continue;
+
+    // Determine the full grand-staff vertical band for this measure row
+    let rowTopY = Infinity;
+    let rowBottomY = -Infinity;
+    for (const gm of measureRow) {
+      const st = gm?.getVFStave?.();
+      if (!st) continue;
+      const y0 = st.getYForLine?.(0);
+      const y4 = st.getYForLine?.(4);
+      if (typeof y0 === 'number' && y0 > 0) rowTopY = Math.min(rowTopY, y0);
+      if (typeof y4 === 'number' && y4 > 0) rowBottomY = Math.max(rowBottomY, y4);
+    }
+    if (!Number.isFinite(rowTopY) || !Number.isFinite(rowBottomY)) continue;
+
+    // Deduplicate columns by beatKey within each measure (combining RH + LH at the same beat)
+    const beatCols = new Map<number, { svg: SVGSVGElement; beat: number; xs: number[] }>();
+    for (const gm of measureRow) {
+      if (!gm?.staffEntries) continue;
+      for (const se of gm.staffEntries) {
+        const beat = Math.max(0, (se.relInMeasureTimestamp?.RealValue ?? 0) * 4);
+        const beatKey = Math.round(beat * 24);
+        if (!se.graphicalVoiceEntries) continue;
+        for (const gve of se.graphicalVoiceEntries) {
+          const el =
+            gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+          if (!el?.ownerSVGElement) continue;
+          try {
+            const bb = (el as SVGGraphicsElement).getBBox();
+            if (bb.width <= 0) continue;
+            const cx = bb.x + bb.width / 2;
+            const existing = beatCols.get(beatKey);
+            if (existing) {
+              existing.xs.push(cx);
+            } else {
+              beatCols.set(beatKey, { svg: el.ownerSVGElement, beat, xs: [cx] });
+            }
+          } catch {
+            // ignore detached
+          }
+        }
+      }
+    }
+
+    for (const col of beatCols.values()) {
+      const avgX = col.xs.reduce((a, b) => a + b, 0) / col.xs.length;
+      targets.push({
+        svg: col.svg,
+        measureNumber: mNum,
+        beatInMeasure: col.beat,
+        cx: avgX,
+        topY: rowTopY,
+        bottomY: rowBottomY,
+      });
+    }
+  }
+
+  return targets;
 }
 
 function styleFingerSvgNode(node: SVGElement | null | undefined, color: string): void {
@@ -627,12 +740,441 @@ function applyNoteFeedbackOverlay(
   }
 }
 
+/**
+ * Resolves overlapping OSMD-engraved text labels (e.g. stacked tempo/expression/dynamics
+ * markings that share the same beat) by gently separating colliding SVG `<text>` boxes.
+ */
+function resolveOsmdTextOverlaps(container: HTMLDivElement | null): void {
+  if (!container) return;
+  const svgs = Array.from(container.querySelectorAll('svg')) as SVGSVGElement[];
+
+  for (const svg of svgs) {
+    const textEls = Array.from(svg.querySelectorAll('text')).filter((el) => {
+      if (el.closest('.clavier-chord-layer') || el.closest('.clavier-phantom-layer')) return false;
+      const txt = (el.textContent ?? '').trim();
+      if (txt.length < 2) return false;
+      // Don't touch single-digit fingerings or short measure numbers
+      if (/^[1-5]$/.test(txt)) return false;
+      return true;
+    });
+
+    const placed: Array<{ el: SVGTextElement; x1: number; y1: number; x2: number; y2: number }> = [];
+
+    for (const el of textEls) {
+      let bb: DOMRect;
+      try {
+        bb = el.getBBox();
+      } catch {
+        continue;
+      }
+      if (bb.width <= 0 || bb.height <= 0) continue;
+
+      let x1 = bb.x;
+      let y1 = bb.y;
+      let x2 = bb.x + bb.width;
+      let y2 = bb.y + bb.height;
+
+      // Check if this label significantly collides with an already-placed text label
+      let totalDy = 0;
+      for (let guard = 0; guard < 4; guard++) {
+        const blocker = placed.find((p) => {
+          const overlapX = Math.min(x2, p.x2) - Math.max(x1, p.x1);
+          const overlapY = Math.min(y2, p.y2) - Math.max(y1, p.y1);
+          return overlapX > 3 && overlapY > 3;
+        });
+        if (!blocker) break;
+
+        // Nudge cleanly below the blocking text (or above if near the very top margin)
+        const moveDown = blocker.y2 - y1 + 2.5;
+        const moveUp = blocker.y1 - y2 - 2.5;
+        const dy = y1 + moveUp >= 4 && y1 < 65 ? moveUp : moveDown;
+
+        y1 += dy;
+        y2 += dy;
+        totalDy += dy;
+      }
+
+      if (Math.abs(totalDy) > 0.5) {
+        const origYAttr = el.getAttribute('y');
+        if (origYAttr !== null && Number.isFinite(parseFloat(origYAttr))) {
+          el.setAttribute('y', (parseFloat(origYAttr) + totalDy).toFixed(1));
+        } else {
+          const prevTf = el.getAttribute('transform') ?? '';
+          el.setAttribute('transform', `${prevTf} translate(0, ${totalDy.toFixed(1)})`.trim());
+        }
+      }
+
+      placed.push({ el, x1, y1, x2, y2 });
+    }
+  }
+}
+
+/**
+ * Draws clean arched harmonic chord hints (e.g. "C maj", "D min7/C", "G7/B") above the
+ * top staff spanning each detected chord window, automatically clearing stems, fingerings,
+ * and OSMD tempo/expression markings.
+ * Runs in its own SVG layer so toggling Chords is instant with zero OSMD re-engraving.
+ */
+function applyChordHintsOverlay(
+  osmd: OpenSheetMusicDisplay,
+  container: HTMLDivElement | null,
+  chordSpans: ChordSpan[],
+  showChordHints: boolean,
+  visibleRange?: { start: number; end: number } | null,
+): void {
+  if (!container) return;
+
+  // Restore any OSMD tempo/expression labels previously lifted to clear a chord arch
+  container.querySelectorAll<SVGTextElement>('[data-clavier-chord-nudged="1"]').forEach((el) => {
+    const origY = el.getAttribute('data-clavier-orig-y');
+    if (origY !== null) {
+      el.setAttribute('y', origY);
+    }
+    el.removeAttribute('data-clavier-chord-nudged');
+    el.removeAttribute('data-clavier-orig-y');
+  });
+
+  container.querySelectorAll('.clavier-chord-layer').forEach((el) => el.remove());
+  if (!showChordHints || chordSpans.length === 0) return;
+
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        parentSourceMeasure?: { Duration?: { RealValue?: number } };
+        getVFStave?: () => {
+          getYForLine?: (line: number) => number;
+          getNoteStartX?: () => number;
+          getNoteEndX?: () => number;
+        };
+        staffEntries?: Array<{
+          relInMeasureTimestamp?: { RealValue?: number };
+          FingeringEntries?: Array<{ SVGNode?: SVGElement | null }>;
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return;
+
+  // Group chord spans by measureNumber for O(1) lookup
+  const spansByMeasure = new Map<number, ChordSpan[]>();
+  for (const sp of chordSpans) {
+    const arr = spansByMeasure.get(sp.measureNumber);
+    if (arr) arr.push(sp);
+    else spansByMeasure.set(sp.measureNumber, [sp]);
+  }
+
+  const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
+  const placedPillsBySvg = new Map<
+    SVGSVGElement,
+    Array<{ x1: number; x2: number; y: number; h: number }>
+  >();
+  const osmdTextsBySvg = new Map<
+    SVGSVGElement,
+    Array<{ el: SVGTextElement; text: string; x1: number; y1: number; x2: number; y2: number }>
+  >();
+
+  const getLayer = (svg: SVGSVGElement): SVGGElement => {
+    let g = layerBySvg.get(svg);
+    if (!g) {
+      g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('class', 'clavier-chord-layer');
+      g.setAttribute('pointer-events', 'none');
+      svg.appendChild(g);
+      layerBySvg.set(svg, g);
+      placedPillsBySvg.set(svg, []);
+
+      // Snapshot existing OSMD text bboxes once per SVG so chord arches never collide with tempo/expressions
+      const texts: Array<{
+        el: SVGTextElement;
+        text: string;
+        x1: number;
+        y1: number;
+        x2: number;
+        y2: number;
+      }> = [];
+      svg.querySelectorAll('text').forEach((el) => {
+        if (el.closest('.clavier-chord-layer') || el.closest('.clavier-phantom-layer')) return;
+        const txt = (el.textContent ?? '').trim();
+        if (!txt || /^[1-5]$/.test(txt)) return;
+        try {
+          const bb = el.getBBox();
+          if (bb.width > 0 && bb.height > 0) {
+            texts.push({
+              el,
+              text: txt,
+              x1: bb.x,
+              y1: bb.y,
+              x2: bb.x + bb.width,
+              y2: bb.y + bb.height,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      });
+      osmdTextsBySvg.set(svg, texts);
+    }
+    return g;
+  };
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow) || measureRow.length === 0) continue;
+    const topMeasure = measureRow[0];
+    if (!topMeasure) continue;
+    const mNum = topMeasure.MeasureNumber;
+    if (typeof mNum !== 'number') continue;
+
+    // Skip measures outside the active Focus Loop window (OSMD still keeps unrendered measures in MeasureList!)
+    if (visibleRange && (mNum < visibleRange.start || mNum > visibleRange.end)) continue;
+
+    const mSpans = spansByMeasure.get(mNum);
+    if (!mSpans || mSpans.length === 0) continue;
+
+    const vfStave = topMeasure.getVFStave?.();
+    if (!vfStave) continue;
+
+    const durationBeats = Math.max(
+      0.5,
+      (topMeasure.parentSourceMeasure?.Duration?.RealValue ?? 1) * 4,
+    );
+    const noteStartX = vfStave.getNoteStartX?.() ?? 0;
+    const noteEndX = vfStave.getNoteEndX?.() ?? 0;
+    const topLineY = vfStave.getYForLine?.(0) ?? 0;
+
+    // Guard against unrendered/stubbed OSMD measures whose stave coordinates are (0, 0)
+    if (noteStartX <= 0 || noteEndX <= noteStartX + 4 || topLineY <= 4) continue;
+
+    let measureSvg: SVGSVGElement | null = null;
+    const entryBoxes: Array<{ beat: number; minX: number; maxX: number; topMinY: number }> = [];
+
+    // Scan ALL staves in the measure for exact horizontal notehead bounds (so LH-only beats
+    // are covered too), while tracking vertical clearance (`topMinY`) from the top staff only.
+    for (let staffIdx = 0; staffIdx < measureRow.length; staffIdx++) {
+      const gm = measureRow[staffIdx];
+      if (!gm?.staffEntries) continue;
+
+      for (const se of gm.staffEntries) {
+        const beat = (se.relInMeasureTimestamp?.RealValue ?? 0) * 4;
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let topMinY = Infinity;
+
+        if (se.graphicalVoiceEntries) {
+          for (const gve of se.graphicalVoiceEntries) {
+            const el =
+              gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+            if (!el) continue;
+            if (!measureSvg && el.ownerSVGElement) measureSvg = el.ownerSVGElement;
+            try {
+              const bb = (el as SVGGraphicsElement).getBBox();
+              if (bb.width > 0) {
+                minX = Math.min(minX, bb.x);
+                maxX = Math.max(maxX, bb.x + bb.width);
+                if (staffIdx === 0) {
+                  topMinY = Math.min(topMinY, bb.y);
+                }
+              }
+            } catch {
+              // ignore detached
+            }
+          }
+        }
+
+        if (staffIdx === 0 && se.FingeringEntries) {
+          for (const fe of se.FingeringEntries) {
+            const fEl = fe?.SVGNode;
+            if (!fEl) continue;
+            try {
+              const bb = (fEl as SVGGraphicsElement).getBBox();
+              if (bb.height > 0) {
+                topMinY = Math.min(topMinY, bb.y);
+              }
+            } catch {
+              // ignore detached
+            }
+          }
+        }
+
+        if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+          entryBoxes.push({ beat, minX, maxX, topMinY });
+        }
+      }
+    }
+
+    // Never fall back to a generic SVG for an unrendered measure — prevents upper-left stacking!
+    if (!measureSvg) continue;
+    const svg = measureSvg;
+    const layer = getLayer(svg);
+
+    const usableW = Math.max(24, noteEndX - noteStartX);
+    let prevSpanX2: number | null = null;
+
+    for (let sIdx = 0; sIdx < mSpans.length; sIdx++) {
+      const sp = mSpans[sIdx];
+      const inSpan = entryBoxes.filter(
+        (b) => b.beat >= sp.startBeatInMeasure - 0.02 && b.beat < sp.endBeatInMeasure - 0.01,
+      );
+
+      let x1: number;
+      let x2: number;
+      let highestY = topLineY - 10;
+
+      if (inSpan.length > 0) {
+        // Use the exact rendered SVG notehead bounds directly (do NOT clamp to VexFlow's
+        // noteEndX, which often stops left of the final eighth/sixteenth note in OSMD!)
+        x1 = Math.min(...inSpan.map((b) => b.minX)) - 4;
+        x2 = Math.max(...inSpan.map((b) => b.maxX)) + 4;
+        for (const b of inSpan) {
+          if (Number.isFinite(b.topMinY)) {
+            highestY = Math.min(highestY, b.topMinY);
+          }
+        }
+      } else {
+        x1 = noteStartX + (sp.startBeatInMeasure / durationBeats) * usableW + 2;
+        x2 = noteStartX + (sp.endBeatInMeasure / durationBeats) * usableW - 2;
+      }
+
+      // Keep a crisp gap between consecutive chord arches inside the same measure
+      if (prevSpanX2 !== null && x1 < prevSpanX2 + 4) {
+        x1 = Math.min(x2 - 8, prevSpanX2 + 4);
+      }
+
+      if (x2 - x1 < 28) {
+        const mid = (x1 + x2) / 2;
+        x1 = mid - 14;
+        x2 = mid + 14;
+      }
+      prevSpanX2 = x2;
+
+      const midX = (x1 + x2) / 2;
+      const spanW = x2 - x1;
+      const isCompact = spanW < 62;
+      const fontSize = isCompact ? 8.8 : 10;
+      const approxTextW = sp.label.length * (isCompact ? 5.3 : 6.2) + (isCompact ? 8 : 10);
+      const pillW = Math.max(isCompact ? 26 : 30, approxTextW);
+      const pillH = isCompact ? 13 : 14.5;
+
+      const archHeight = Math.min(11, Math.max(6.5, spanW * 0.065));
+
+      // Sit cleanly above notes, stems, and above-staff fingerings without clipping off top of SVG
+      const baseY = Math.max(24, Math.min(topLineY - 14, highestY - 5));
+      let apexY = Math.max(12, baseY - archHeight);
+
+      // Gently stagger upward if adjacent beat-level pills would collide horizontally (e.g. Moonlight m.4)
+      const placedPills = placedPillsBySvg.get(svg) ?? [];
+      const pLeft = midX - pillW / 2 - 2;
+      const pRight = midX + pillW / 2 + 2;
+      let guard = 0;
+      while (
+        guard < 3 &&
+        placedPills.some(
+          (p) =>
+            pLeft < p.x2 &&
+            pRight > p.x1 &&
+            Math.abs(apexY - p.y) < (pillH + p.h) / 2 + 2,
+        )
+      ) {
+        apexY = Math.max(9, apexY - (pillH + 2));
+        guard++;
+      }
+      placedPills.push({ x1: pLeft, x2: pRight, y: apexY, h: pillH });
+
+      // Lift any OSMD tempo/expression heading (e.g. "Adagio sostenuto (♩ = 56)") cleanly above
+      // the chord pill so tempo markings sit at the top and never overlap chord arches
+      const osmdTexts = osmdTextsBySvg.get(svg) ?? [];
+      const pillTop = apexY - pillH / 2 - 2;
+      const pillBottom = apexY + pillH / 2 + 2;
+      for (const tb of osmdTexts) {
+        if (tb.text.length < 3 || /^\d+$/.test(tb.text)) continue;
+        const overlapsX = pLeft - 2 < tb.x2 && pRight + 2 > tb.x1;
+        const overlapsY = pillTop < tb.y2 && pillBottom > tb.y1;
+        if (!overlapsX || !overlapsY) continue;
+
+        const targetBottom = pillTop - 3;
+        const neededLift = tb.y2 - targetBottom;
+        if (neededLift > 0) {
+          const maxSafeLift = Math.max(0, tb.y1 - 3);
+          const lift = Math.min(neededLift, maxSafeLift);
+          if (lift > 0.5) {
+            const curYAttr = tb.el.getAttribute('y');
+            if (curYAttr !== null && Number.isFinite(parseFloat(curYAttr))) {
+              if (!tb.el.getAttribute('data-clavier-chord-nudged')) {
+                tb.el.setAttribute('data-clavier-orig-y', curYAttr);
+                tb.el.setAttribute('data-clavier-chord-nudged', '1');
+              }
+              tb.el.setAttribute('y', (parseFloat(curYAttr) - lift).toFixed(1));
+              tb.y1 -= lift;
+              tb.y2 -= lift;
+            }
+          }
+        }
+      }
+
+      const effectiveArchH = Math.max(6, baseY - apexY);
+      const ctrlY = baseY - effectiveArchH * 1.9;
+
+      const g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('class', 'clavier-chord-hint');
+
+      // Gentle engraved arch curving over the chord/arpeggio span
+      const arch = document.createElementNS(SVG_NS, 'path');
+      arch.setAttribute(
+        'd',
+        `M ${x1.toFixed(1)},${(baseY + 2.5).toFixed(1)} L ${x1.toFixed(1)},${baseY.toFixed(1)} Q ${midX.toFixed(1)},${ctrlY.toFixed(1)} ${x2.toFixed(1)},${baseY.toFixed(1)} L ${x2.toFixed(1)},${(baseY + 2.5).toFixed(1)}`,
+      );
+      arch.setAttribute('fill', 'none');
+      arch.setAttribute('stroke', '#4f46e5');
+      arch.setAttribute('stroke-opacity', '0.58');
+      arch.setAttribute('stroke-width', '1.35');
+      arch.setAttribute('stroke-linecap', 'round');
+      arch.setAttribute('stroke-linejoin', 'round');
+      g.appendChild(arch);
+
+      // Clean white pill backdrop centered at the arch apex so the label reads effortlessly
+      const pill = document.createElementNS(SVG_NS, 'rect');
+      pill.setAttribute('x', (midX - pillW / 2).toFixed(1));
+      pill.setAttribute('y', (apexY - pillH / 2 - 0.5).toFixed(1));
+      pill.setAttribute('width', pillW.toFixed(1));
+      pill.setAttribute('height', pillH.toFixed(1));
+      pill.setAttribute('rx', '6');
+      pill.setAttribute('fill', 'rgba(255, 255, 255, 0.94)');
+      pill.setAttribute('stroke', 'rgba(79, 70, 229, 0.35)');
+      pill.setAttribute('stroke-width', '0.9');
+      g.appendChild(pill);
+
+      const label = document.createElementNS(SVG_NS, 'text');
+      label.setAttribute('x', midX.toFixed(1));
+      label.setAttribute('y', (apexY + (isCompact ? 2.4 : 2.8)).toFixed(1));
+      label.setAttribute('text-anchor', 'middle');
+      label.setAttribute('font-size', String(fontSize));
+      label.setAttribute('font-weight', '700');
+      label.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+      label.setAttribute('fill', '#312e81');
+      label.textContent = sp.label;
+      g.appendChild(label);
+
+      layer.appendChild(g);
+    }
+  }
+}
+
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   xmlText,
   startMeasure,
   endMeasure,
   focusLoopOnly,
   showScoreFingerings,
+  showChordHints,
+  chordSpans,
   handFilter,
   keyFifths,
   noteMarks,
@@ -640,19 +1182,33 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   zoom,
   cursorMeasureNumber,
   cursorBeatInMeasure,
+  onSeekToPosition,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const isReadyRef = useRef(false);
   const cursorStepsRef = useRef<Array<{ measure: number; beat: number }>>([]);
+  const clickableTargetsRef = useRef<ClickableNoteTarget[]>([]);
   const currentStepIdxRef = useRef<number>(-1);
   const lastScrolledSystemRef = useRef<number | null>(null);
+  const onSeekRef = useRef(onSeekToPosition);
+  onSeekRef.current = onSeekToPosition;
   const noteMarksRef = useRef(noteMarks);
   noteMarksRef.current = noteMarks;
   const phantomNotesRef = useRef(phantomNotes);
   phantomNotesRef.current = phantomNotes;
   const keyFifthsRef = useRef(keyFifths);
   keyFifthsRef.current = keyFifths;
+  const showChordHintsRef = useRef(showChordHints);
+  showChordHintsRef.current = showChordHints;
+  const chordSpansRef = useRef(chordSpans);
+  chordSpansRef.current = chordSpans;
+  const focusLoopOnlyRef = useRef(focusLoopOnly);
+  focusLoopOnlyRef.current = focusLoopOnly;
+  const startMeasureRef = useRef(startMeasure);
+  startMeasureRef.current = startMeasure;
+  const endMeasureRef = useRef(endMeasure);
+  endMeasureRef.current = endMeasure;
   const [renderError, setRenderError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -666,6 +1222,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     setRenderError(null);
     isReadyRef.current = false;
     cursorStepsRef.current = [];
+    clickableTargetsRef.current = [];
     currentStepIdxRef.current = -1;
     lastScrolledSystemRef.current = null;
 
@@ -713,15 +1270,31 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
         osmd.EngravingRules.FingeringTextSize = 1.55;
         osmd.EngravingRules.FingeringOffsetY = 0.15;
         osmd.EngravingRules.FingeringPaddingY = -0.1;
+        // Leave clean headroom above systems so tempo headings + arched chord hints never crowd the staff above
+        osmd.EngravingRules.PageTopMargin = Math.max(osmd.EngravingRules.PageTopMargin, 5.8);
+        osmd.EngravingRules.MinSkyBottomDistBetweenSystems = Math.max(
+          osmd.EngravingRules.MinSkyBottomDistBetweenSystems,
+          5.0,
+        );
         osmd.zoom = zoom;
 
-        // Preserve hand coloring & note feedback overlay across autoResize re-renders as well as initial render
+        // Preserve hand coloring, text de-overlap, chord arches & note feedback across autoResize re-renders
         const baseRender = osmd.render.bind(osmd);
         osmd.render = () => {
           baseRender();
           if (showScoreFingerings) {
             colorizeSheetFingerings(osmd, handFilter);
           }
+          resolveOsmdTextOverlaps(container);
+          applyChordHintsOverlay(
+            osmd,
+            container,
+            chordSpansRef.current,
+            showChordHintsRef.current,
+            focusLoopOnlyRef.current
+              ? { start: startMeasureRef.current, end: endMeasureRef.current }
+              : null,
+          );
           applyNoteFeedbackOverlay(
             osmd,
             container,
@@ -729,6 +1302,12 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
             phantomNotesRef.current,
             handFilter,
             keyFifthsRef.current,
+          );
+          clickableTargetsRef.current = collectClickableNoteTargets(
+            osmd,
+            focusLoopOnlyRef.current
+              ? { start: startMeasureRef.current, end: endMeasureRef.current }
+              : null,
           );
         };
 
@@ -859,6 +1438,19 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     }
   }, [cursorMeasureNumber, cursorBeatInMeasure, loading]);
 
+  // Apply arched harmonic chord hints without re-engraving OSMD
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (!osmd || !isReadyRef.current) return;
+    applyChordHintsOverlay(
+      osmd,
+      containerRef.current,
+      chordSpans,
+      showChordHints,
+      focusLoopOnly ? { start: startMeasure, end: endMeasure } : null,
+    );
+  }, [chordSpans, showChordHints, focusLoopOnly, startMeasure, endMeasure, loading]);
+
   // Apply live notehead accuracy colors & phantom misplayed notes without re-engraving OSMD
   useEffect(() => {
     const osmd = osmdRef.current;
@@ -873,6 +1465,51 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     );
   }, [noteMarks, phantomNotes, handFilter, keyFifths, loading]);
 
+  // Click any note or beat on the rendered sheet music to jump the play marker there
+  const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const seek = onSeekRef.current;
+    if (!seek || !isReadyRef.current) return;
+    const targets = clickableTargetsRef.current;
+    if (targets.length === 0) return;
+
+    const targetEl = e.target as Element | null;
+    const svg = targetEl?.closest('svg') as SVGSVGElement | null;
+    if (!svg) return;
+
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return;
+    const pt = svg.createSVGPoint();
+    pt.x = e.clientX;
+    pt.y = e.clientY;
+    const svgPt = pt.matrixTransform(ctm.inverse());
+
+    const inSvg = targets.filter((t) => t.svg === svg);
+    if (inSvg.length === 0) return;
+
+    // Match the system vertical band containing the click (with generous margin above/below grand staff)
+    const inBand = inSvg.filter(
+      (t) => svgPt.y >= t.topY - 36 && svgPt.y <= t.bottomY + 36,
+    );
+    const candidates = inBand.length > 0 ? inBand : inSvg;
+
+    let best: ClickableNoteTarget | null = null;
+    let bestScore = Infinity;
+    for (const t of candidates) {
+      const dx = Math.abs(svgPt.x - t.cx);
+      const midY = (t.topY + t.bottomY) / 2;
+      const dy = inBand.length > 0 ? 0 : Math.abs(svgPt.y - midY);
+      const score = dx + dy * 4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = t;
+      }
+    }
+
+    if (best && Math.abs(svgPt.x - best.cx) <= 95) {
+      seek(best.measureNumber, best.beatInMeasure);
+    }
+  };
+
   return (
     <div className="sheet-viewer-shell">
       {loading && (
@@ -881,7 +1518,12 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       {renderError && (
         <div className="sheet-overlay-msg error">Sheet render error: {renderError}</div>
       )}
-      <div ref={containerRef} className="sheet-canvas" />
+      <div
+        ref={containerRef}
+        className="sheet-canvas clickable-sheet"
+        onClick={handleCanvasClick}
+        title="Click any note on the score to move the cursor and preview its piano keys"
+      />
     </div>
   );
 };

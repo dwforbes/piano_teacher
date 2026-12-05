@@ -813,6 +813,10 @@ body,
   width: 100%;
 }
 
+.sheet-canvas.clickable-sheet svg {
+  cursor: pointer;
+}
+
 .sheet-overlay-msg {
   padding: 20px;
   text-align: center;

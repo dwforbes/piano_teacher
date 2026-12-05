@@ -5,6 +5,7 @@ export type MidiActionId =
   | 'stop'
   | 'prevPhrase'
   | 'nextPhrase'
+  | 'toggleLoop'
   | 'restartLoop'
   | 'cycleMode'
   | 'toggleFocusLoop'
@@ -33,7 +34,8 @@ export const MIDI_ACTION_DEFS: MidiActionDefinition[] = [
   { id: 'stop', label: 'Stop', description: 'Stop playback and silence audio immediately' },
   { id: 'prevPhrase', label: 'Back (Prev Loop)', description: 'Shift loop range backward by phrase span' },
   { id: 'nextPhrase', label: 'Forward (Next Loop)', description: 'Shift loop range forward by phrase span' },
-  { id: 'restartLoop', label: 'Loop / Restart', description: 'Restart the current loop from its first measure' },
+  { id: 'toggleLoop', label: 'Loop Toggle', description: 'Toggle continuous repeat at the end of the selected bars' },
+  { id: 'restartLoop', label: 'Restart Phrase', description: 'Restart playback from the first selected measure' },
   { id: 'cycleMode', label: 'Cycle Mode', description: 'Switch Wait → Rhythm → Listen' },
   { id: 'toggleFocusLoop', label: 'Focus Loop Toggle', description: 'Switch between Focus Loop and Full Score' },
   { id: 'toggleMetronome', label: 'Toggle Metronome', description: 'Turn metronome clicks on or off' },
@@ -80,9 +82,10 @@ export function getDefaultAlesisQx61Bindings(): MidiBindingsMap {
       { kind: 'cc', number: 116, label: 'CC 116' },
       { kind: 'mmc', number: 0x04, label: 'MMC Forward' },
     ],
-    restartLoop: [
+    toggleLoop: [
       { kind: 'cc', number: 114, label: 'CC 114' },
     ],
+    restartLoop: [],
     cycleMode: [
       { kind: 'cc', number: 119, label: 'CC 119' },
       { kind: 'mmc', number: 0x06, label: 'MMC Record' },
@@ -107,6 +110,15 @@ export function loadMidiBindings(): MidiBindingsMap {
       if (Array.isArray(parsed[def.id])) {
         merged[def.id] = parsed[def.id]!;
       }
+    }
+    // Migrate legacy factory default where CC 114 was bound to restartLoop before toggleLoop existed
+    if (
+      parsed.toggleLoop === undefined &&
+      merged.restartLoop.length === 1 &&
+      merged.restartLoop[0].kind === 'cc' &&
+      merged.restartLoop[0].number === 114
+    ) {
+      merged.restartLoop = [];
     }
     return merged;
   } catch {

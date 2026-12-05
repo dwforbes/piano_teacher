@@ -7,6 +7,7 @@ import {
 } from '../musicXmlParser';
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
+import { analyzeScoreChords } from '../chordAnalyzer';
 import {
   getDefaultAlesisQx61Bindings,
   isNoteBoundToAction,
@@ -21,7 +22,7 @@ import {
   getTimingWindow,
   velocityToDynamicLabel,
 } from '../scoringEngine';
-import { NoteEvent } from '../../types/music';
+import { MeasureInfo, NoteEvent, ParsedScore } from '../../types/music';
 
 function makeNote(overrides: Partial<NoteEvent> = {}): NoteEvent {
   return {
@@ -569,5 +570,172 @@ describe('getSustainedNotesAtBeat (polyphonic hold tracking)', () => {
     ]);
     expect(spiky?.touchMode).toBe('evenness');
     expect(spiky!.touchScore).toBeLessThan(55);
+  });
+});
+
+describe('analyzeScoreChords (harmonic sight-reading spans)', () => {
+  const makeMeasure = (
+    number: number,
+    startBeat: number,
+    keyFifths = 0,
+    durationBeats = 4,
+  ): MeasureInfo => ({
+    index: number - 1,
+    number,
+    startBeat,
+    durationBeats,
+    timeSigBeats: durationBeats,
+    timeSigBeatType: 4,
+    tempoBpm: 76,
+    keyFifths,
+  });
+
+  const wrapScore = (measures: MeasureInfo[], notes: NoteEvent[]): ParsedScore => ({
+    id: 'test-harmony',
+    title: 'Test Harmony',
+    composer: 'Test',
+    xmlText: '',
+    defaultTempoBpm: 76,
+    tempoEvents: [],
+    keySignature: buildKeySignatureInfo(measures[0]?.keyFifths ?? 0),
+    difficulty: analyzeDifficulty({
+      notes,
+      bpm: 76,
+      keySignature: buildKeySignatureInfo(measures[0]?.keyFifths ?? 0),
+    }),
+    measures,
+    notes,
+    voices: [],
+    minMidi: 48,
+    maxMidi: 76,
+  });
+
+  it('detects arpeggiated Prelude in C Major chords including inversions and pedal bass', () => {
+    // m.1: C maj arpeggio (C4-E4-G4-C5-E5)
+    // m.2: D min7/C arpeggio (C4-D4-A4-D5-F5)
+    // m.3: G7/B arpeggio (B3-D4-G4-D5-F5)
+    // m.4: G7/C pedal chord (C3 pedal + G4-B4-D5-F5)
+    const measures = [
+      makeMeasure(1, 0, 0),
+      makeMeasure(2, 4, 0),
+      makeMeasure(3, 8, 0),
+      makeMeasure(4, 12, 0),
+    ];
+
+    const arpBar = (mNum: number, mStart: number, bassMidi: number, upperMidis: number[]): NoteEvent[] => [
+      makeNote({
+        id: `m${mNum}_b`,
+        measureIndex: mNum - 1,
+        measureNumber: mNum,
+        beatInMeasure: 0,
+        startBeat: mStart,
+        durationBeats: 4,
+        soundingDurationBeats: 4,
+        midi: bassMidi,
+        hand: 'LH',
+      }),
+      ...upperMidis.map((midi, i) =>
+        makeNote({
+          id: `m${mNum}_u${i}`,
+          measureIndex: mNum - 1,
+          measureNumber: mNum,
+          beatInMeasure: 0.25 + i * 0.5,
+          startBeat: mStart + 0.25 + i * 0.5,
+          durationBeats: 0.5,
+          soundingDurationBeats: 0.5,
+          midi,
+          hand: 'RH',
+        }),
+      ),
+    ];
+
+    const notes: NoteEvent[] = [
+      ...arpBar(1, 0, 60, [64, 67, 72, 76, 67, 72, 76]),
+      ...arpBar(2, 4, 60, [62, 69, 74, 77, 69, 74, 77]),
+      ...arpBar(3, 8, 59, [62, 67, 74, 77, 67, 74, 77]),
+      ...arpBar(4, 12, 48, [67, 71, 74, 77, 67, 71, 74]),
+    ];
+
+    const spans = analyzeScoreChords(wrapScore(measures, notes));
+    expect(spans.map((s) => `${s.measureNumber}:${s.label}`)).toEqual([
+      '1:C maj',
+      '2:D min7/C',
+      '3:G7/B',
+      '4:G7/C',
+    ]);
+    expect(spans.every((s) => s.isArpeggiated && s.confidence >= 0.85)).toBe(true);
+  });
+
+  it('splits a measure cleanly when harmony changes mid-bar (e.g. D maj -> A maj) and skips running scales', () => {
+    const measures = [makeMeasure(1, 0, 2), makeMeasure(2, 4, 0)];
+    const notes: NoteEvent[] = [
+      // m.1 beats 0-2: D maj (D3 + F#4 + A4 + D5)
+      makeNote({ id: 'c1', measureIndex: 0, measureNumber: 1, beatInMeasure: 0, startBeat: 0, durationBeats: 2, soundingDurationBeats: 2, midi: 50, hand: 'LH' }),
+      makeNote({ id: 'c2', measureIndex: 0, measureNumber: 1, beatInMeasure: 0, startBeat: 0, durationBeats: 2, soundingDurationBeats: 2, midi: 66, hand: 'RH' }),
+      makeNote({ id: 'c3', measureIndex: 0, measureNumber: 1, beatInMeasure: 0.5, startBeat: 0.5, durationBeats: 1.5, soundingDurationBeats: 1.5, midi: 69, hand: 'RH' }),
+      // m.1 beats 2-4: A maj (A2 + C#4 + E4 + A4)
+      makeNote({ id: 'c4', measureIndex: 0, measureNumber: 1, beatInMeasure: 2, startBeat: 2, durationBeats: 2, soundingDurationBeats: 2, midi: 45, hand: 'LH' }),
+      makeNote({ id: 'c5', measureIndex: 0, measureNumber: 1, beatInMeasure: 2, startBeat: 2, durationBeats: 2, soundingDurationBeats: 2, midi: 61, hand: 'RH' }),
+      makeNote({ id: 'c6', measureIndex: 0, measureNumber: 1, beatInMeasure: 2.5, startBeat: 2.5, durationBeats: 1.5, soundingDurationBeats: 1.5, midi: 64, hand: 'RH' }),
+      // m.2: pure 8-note C major ascending scale (should NOT emit a noisy chord hint)
+      ...[60, 62, 64, 65, 67, 69, 71, 72].map((midi, i) =>
+        makeNote({
+          id: `sc_${i}`,
+          measureIndex: 1,
+          measureNumber: 2,
+          beatInMeasure: i * 0.5,
+          startBeat: 4 + i * 0.5,
+          durationBeats: 0.5,
+          soundingDurationBeats: 0.5,
+          midi,
+          hand: 'RH',
+        }),
+      ),
+    ];
+
+    const spans = analyzeScoreChords(wrapScore(measures, notes));
+    expect(spans).toHaveLength(2);
+    expect(spans[0]).toMatchObject({ measureNumber: 1, startBeatInMeasure: 0, endBeatInMeasure: 2, label: 'D maj' });
+    expect(spans[1]).toMatchObject({ measureNumber: 1, startBeatInMeasure: 2, endBeatInMeasure: 4, label: 'A maj' });
+  });
+
+  it('splits beat-by-beat on Moonlight Sonata bar 4 (C natural -> C sharp -> C natural over G# pedal) with 100% purity', () => {
+    const measures = [makeMeasure(4, 0, 4)]; // C# minor (4 sharps)
+    const triplet = (beat: number, midis: [number, number, number]): NoteEvent[] =>
+      midis.map((midi, i) =>
+        makeNote({
+          id: `ml_${beat}_${i}`,
+          measureIndex: 0,
+          measureNumber: 4,
+          beatInMeasure: beat + i / 3,
+          startBeat: beat + i / 3,
+          durationBeats: 1 / 3,
+          soundingDurationBeats: 1 / 3,
+          midi,
+          hand: 'RH',
+        }),
+      );
+
+    const notes: NoteEvent[] = [
+      // Sustained G#2 LH bass pedal across beats 0-2 and 2-4
+      makeNote({ id: 'ml_b1', measureIndex: 0, measureNumber: 4, beatInMeasure: 0, startBeat: 0, durationBeats: 2, soundingDurationBeats: 2, midi: 44, hand: 'LH' }),
+      makeNote({ id: 'ml_b2', measureIndex: 0, measureNumber: 4, beatInMeasure: 2, startBeat: 2, durationBeats: 2, soundingDurationBeats: 2, midi: 44, hand: 'LH' }),
+      // Beat 0: G#3 - C4 (B#3) - F#4 => G#7
+      ...triplet(0, [56, 60, 66]),
+      // Beat 1: G#3 - C#4 - E4 => C# min/G#
+      ...triplet(1, [56, 61, 64]),
+      // Beat 2: G#3 - C#4 - D#4 => G# sus4
+      ...triplet(2, [56, 61, 63]),
+      // Beat 3: F#3 - C4 (B#3) - D#4 (+ G#2 bass) => G#7
+      ...triplet(3, [54, 60, 63]),
+    ];
+
+    const spans = analyzeScoreChords(wrapScore(measures, notes));
+    expect(spans.map((s) => `${s.startBeatInMeasure}-${s.endBeatInMeasure}:${s.label}`)).toEqual([
+      '0-1:G♯7',
+      '1-2:C♯ min/G♯',
+      '2-3:G♯ sus4',
+      '3-4:G♯7',
+    ]);
   });
 });

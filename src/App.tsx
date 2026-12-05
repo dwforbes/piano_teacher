@@ -14,6 +14,7 @@ import {
   Music,
   Pause,
   Play,
+  Repeat,
   RotateCcw,
   Sliders,
   Sparkles,
@@ -24,6 +25,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  ChordSlice,
   ColorMode,
   Hand,
   HandFilter,
@@ -78,6 +80,7 @@ import {
 } from './engine/scoringEngine';
 import { TempoMap } from './engine/tempoMap';
 import { analyzeDifficulty } from './engine/difficultyAnalyzer';
+import { analyzeScoreChords } from './engine/chordAnalyzer';
 import {
   clearScoreProgress,
   loadScoreProgress,
@@ -132,6 +135,7 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [startMeasure, setStartMeasure] = useState(1);
   const [endMeasure, setEndMeasure] = useState(4);
+  const [loopRepeat, setLoopRepeat] = useState(initialSettings.loopRepeat);
   const [focusLoopOnly, setFocusLoopOnly] = useState(initialSettings.focusLoopOnly);
   const [tempoPercent, setTempoPercent] = useState(initialSettings.tempoPercent);
   const [metronomeOn, setMetronomeOn] = useState(initialSettings.metronomeOn);
@@ -154,6 +158,7 @@ export function App() {
   const [showKeySigMarks, setShowKeySigMarks] = useState(initialSettings.showKeySigMarks);
   const [showAutoFingering, setShowAutoFingering] = useState(initialSettings.showAutoFingering);
   const [showScoreFingerings, setShowScoreFingerings] = useState(initialSettings.showScoreFingerings);
+  const [showChordHints, setShowChordHints] = useState(initialSettings.showChordHints);
   const [showDifficultyDetails, setShowDifficultyDetails] = useState(false);
   const [zoom, setZoom] = useState(initialSettings.zoom);
 
@@ -180,6 +185,11 @@ export function App() {
     beat: 0,
   });
   const [currentSliceIdx, setCurrentSliceIdx] = useState(0);
+  const [inspectedSlice, setInspectedSlice] = useState<{
+    slice: ChordSlice;
+    nextSlice?: ChordSlice;
+    sustained: NoteEvent[];
+  } | null>(null);
   const [countInDisplay, setCountInDisplay] = useState<number | null>(null);
   const [hesitationRevealed, setHesitationRevealed] = useState(false);
   const [liveTimingNote, setLiveTimingNote] = useState<{
@@ -270,6 +280,9 @@ export function App() {
     [score.xmlText, score.notes, showScoreFingerings, showAutoFingering, handFilter],
   );
 
+  // Analyze high-confidence harmonic chord spans across the piece for arched sight-reading hints
+  const chordSpans = useMemo(() => analyzeScoreChords(score), [score]);
+
   // Live practice-adjusted difficulty (reflects your current loop, tempo %, and active hands/voices!)
   const practiceDifficulty = useMemo(
     () =>
@@ -317,6 +330,9 @@ export function App() {
 
   const loopNotesActiveRef = useRef(loopNotesActive);
   loopNotesActiveRef.current = loopNotesActive;
+
+  const loopRepeatRef = useRef(loopRepeat);
+  loopRepeatRef.current = loopRepeat;
 
   const midiBindingsRef = useRef(midiBindings);
   midiBindingsRef.current = midiBindings;
@@ -505,6 +521,7 @@ export function App() {
     setEndMeasure(fourthNum);
     setCursorPos({ measure: firstNum, beat: 0 });
     setCurrentSliceIdx(0);
+    setInspectedSlice(null);
     setLastSummary(null);
     setStreak(0);
     setRampBanner(null);
@@ -594,6 +611,7 @@ export function App() {
       instrumentId,
       mode,
       handFilter,
+      loopRepeat,
       focusLoopOnly,
       tempoPercent,
       metronomeOn,
@@ -613,6 +631,7 @@ export function App() {
       showKeySigMarks,
       showAutoFingering,
       showScoreFingerings,
+      showChordHints,
       zoom,
       selectedStarterId: selectedStarterId === 'custom' ? initialSettings.selectedStarterId : selectedStarterId,
     });
@@ -620,6 +639,7 @@ export function App() {
     instrumentId,
     mode,
     handFilter,
+    loopRepeat,
     focusLoopOnly,
     tempoPercent,
     metronomeOn,
@@ -639,6 +659,7 @@ export function App() {
     showKeySigMarks,
     showAutoFingering,
     showScoreFingerings,
+    showChordHints,
     zoom,
     selectedStarterId,
     initialSettings.selectedStarterId,
@@ -965,7 +986,7 @@ export function App() {
           }
         }
 
-        // End of loop pass -> finalize & loop again!
+        // End of pass -> finalize, then either loop seamlessly or stop cleanly for review
         const rhythmWinMs = rhythmSessionRef.current?.getWindow().maxWindowMs ?? 240;
         const endGraceSec =
           modeRef.current === 'rhythm'
@@ -974,14 +995,66 @@ export function App() {
         if (elapsedSec >= loopDurationSec + endGraceSec) {
           if (passGen !== playbackGenRef.current) return;
           let nextTempoOverride: number | undefined;
+          let finishedSummary: LoopAttemptSummary | null = null;
           if (modeRef.current === 'rhythm' && rhythmSessionRef.current) {
-            const summary = rhythmSessionRef.current.finalize(90, loopDurationSec * 1000);
-            nextTempoOverride = handleLoopComplete(summary);
+            // Paint any remaining unmatched notes at the tail of the final bar before finalizing
+            const tailMissed = rhythmSessionRef.current.collectNewlyMissed(Number.POSITIVE_INFINITY);
+            for (const mFb of tailMissed) {
+              const ev = noteById.get(mFb.noteId);
+              if (ev) {
+                recordSheetNoteMark(ev.measureNumber, ev.beatInMeasure, ev.midi, 'wrong');
+              }
+            }
+            finishedSummary = rhythmSessionRef.current.finalize(90, loopDurationSec * 1000);
+            nextTempoOverride = handleLoopComplete(finishedSummary);
           } else {
             setLoopIteration((n) => n + 1);
           }
-          // Loop seamlessly
-          restartLoopFnRef.current?.(nextTempoOverride);
+
+          if (loopRepeatRef.current) {
+            // Loop seamlessly when Repeat Loop is toggled ON
+            restartLoopFnRef.current?.(nextTempoOverride);
+            return;
+          }
+
+          // Single-pass finish: stop cleanly WITHOUT clearing sheet marks so you can inspect your score!
+          playbackGenRef.current += 1;
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          setCountInDisplay(null);
+          audioEngine.stopScheduledNotes();
+          if (rafIdRef.current !== null) {
+            cancelAnimationFrame(rafIdRef.current);
+            rafIdRef.current = null;
+          }
+          rhythmSessionRef.current = null;
+          currentTimedBeatRef.current = null;
+          inCountInRef.current = false;
+
+          if (finishedSummary) {
+            setNoteProgress({
+              progress: 1,
+              phase: 'idle',
+              label: `Done: ${finishedSummary.overallScore}% (Pitch ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}% · Hold ${finishedSummary.holdScore}%) — Space to play again`,
+              holdingMidis: new Set(),
+              beatLabel: `mm.${startMeasure}–${endMeasure}`,
+            });
+            setTimedLiveNote(
+              {
+                text: `Pass done: ${finishedSummary.overallScore}% (Pitch ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}%)`,
+                tone: finishedSummary.passed ? 'good' : 'warn',
+              },
+              6,
+            );
+          } else {
+            setNoteProgress({
+              progress: 1,
+              phase: 'idle',
+              label: 'Preview complete — Space to play again',
+              holdingMidis: new Set(),
+              beatLabel: `mm.${startMeasure}–${endMeasure}`,
+            });
+          }
           return;
         }
 
@@ -1021,6 +1094,7 @@ export function App() {
 
     setIsPlaying(true);
     isPlayingRef.current = true;
+    setInspectedSlice(null);
     setTimedLiveNote(null);
     clearSheetFeedback();
 
@@ -1034,6 +1108,7 @@ export function App() {
   // Restart current loop cleanly
   const restartLoop = useCallback(() => {
     audioEngine.ensureContext();
+    setInspectedSlice(null);
     setTimedLiveNote(null);
     clearSheetFeedback();
     if (modeRef.current === 'wait') {
@@ -1126,21 +1201,42 @@ export function App() {
           measure: slices[0].measureNumber,
           beat: slices[0].beatInMeasure,
         });
-        setNoteProgress({
-          progress: 0,
-          phase: 'waiting',
-          label: `Loop done (Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%) — ready for m.${slices[0].measureNumber}`,
-          holdingMidis: new Set(),
-          beatLabel: `m.${slices[0].measureNumber}`,
-        });
         waitPassFinishedRef.current = true;
-        setTimedLiveNote(
-          {
-            text: `Loop done! Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%`,
-            tone: summary.passed ? 'good' : 'warn',
-          },
-          4,
-        );
+        if (loopRepeatRef.current) {
+          setNoteProgress({
+            progress: 0,
+            phase: 'waiting',
+            label: `Loop done (Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%) — ready for m.${slices[0].measureNumber}`,
+            holdingMidis: new Set(),
+            beatLabel: `m.${slices[0].measureNumber}`,
+          });
+          setTimedLiveNote(
+            {
+              text: `Loop done! Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%`,
+              tone: summary.passed ? 'good' : 'warn',
+            },
+            4,
+          );
+        } else {
+          // Single-pass finish: stop cleanly while keeping sheet accuracy marks visible for review
+          playbackGenRef.current += 1;
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          setNoteProgress({
+            progress: 1,
+            phase: 'idle',
+            label: `Done: Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}% — Space to play again`,
+            holdingMidis: new Set(),
+            beatLabel: `mm.${startMeasure}–${endMeasure}`,
+          });
+          setTimedLiveNote(
+            {
+              text: `Pass done! Pitch ${summary.pitchAccuracy}% · Hold ${summary.holdScore}%`,
+              tone: summary.passed ? 'good' : 'warn',
+            },
+            6,
+          );
+        }
       } else {
         sliceIdxRef.current = nextIdx;
         setCurrentSliceIdx(nextIdx);
@@ -1596,9 +1692,15 @@ export function App() {
         shiftLoop(1);
         showMidiToast('MIDI: Forward (Next Loop)');
         break;
+      case 'toggleLoop': {
+        const nextLoop = !loopRepeatRef.current;
+        setLoopRepeat(nextLoop);
+        showMidiToast(nextLoop ? 'MIDI: Loop ON' : 'MIDI: Loop OFF');
+        break;
+      }
       case 'restartLoop':
         restartLoop();
-        showMidiToast('MIDI: Restart Loop');
+        showMidiToast('MIDI: Restart Phrase');
         break;
       case 'cycleMode': {
         const order: PracticeMode[] = ['wait', 'rhythm', 'listen'];
@@ -1741,6 +1843,9 @@ export function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
+      } else if (e.key === 'l' || e.key === 'L') {
+        e.preventDefault();
+        setLoopRepeat((v) => !v);
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         restartLoop();
@@ -1875,16 +1980,110 @@ export function App() {
     }
   };
 
+  // Click any note on the rendered sheet music to jump the play marker there & highlight its keys
+  const handleSheetSeek = useCallback(
+    (measureNumber: number, beatInMeasure: number) => {
+      cancelWaitHold();
+      satisfiedInSliceRef.current.clear();
+      waitPassFinishedRef.current = false;
+
+      // Case 1: Clicked inside the active loop range -> snap active slice & cursor directly
+      const inRange =
+        measureNumber >= startMeasure &&
+        measureNumber <= endMeasure &&
+        activeSlices.length > 0;
+
+      if (inRange) {
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < activeSlices.length; i++) {
+          const sl = activeSlices[i];
+          const mDiff = Math.abs(sl.measureNumber - measureNumber);
+          const bDiff = Math.abs(sl.beatInMeasure - beatInMeasure);
+          const dist = mDiff * 100 + bDiff;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+        const target = activeSlices[bestIdx];
+        if (!target) return;
+
+        setInspectedSlice(null);
+        sliceIdxRef.current = bestIdx;
+        setCurrentSliceIdx(bestIdx);
+        setCursorPos({ measure: target.measureNumber, beat: target.beatInMeasure });
+        setNoteProgress({
+          progress: 0,
+          phase: isPlayingRef.current && modeRef.current === 'wait' ? 'waiting' : 'idle',
+          label: `m.${target.measureNumber} — ${target.notes.map((n) => n.pitchName).join(' + ')}`,
+          holdingMidis: new Set(),
+          beatLabel: `m.${target.measureNumber} · beat ${(target.beatInMeasure + 1).toFixed(1).replace(/\.0$/, '')}`,
+        });
+
+        if (isPlayingRef.current && modeRef.current !== 'wait') {
+          restartLoopFnRef.current?.(tempoPercentRef.current, target.startBeat);
+        }
+        return;
+      }
+
+      // Case 2: Clicked outside the active loop range (Full Score view) -> preview those exact keys without altering the loop
+      const measureSlices = buildChordSlices(
+        score,
+        measureNumber,
+        measureNumber,
+        activeHands,
+        activeVoiceKeys,
+      );
+      if (measureSlices.length === 0) {
+        setCursorPos({ measure: measureNumber, beat: beatInMeasure });
+        return;
+      }
+
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < measureSlices.length; i++) {
+        const dist = Math.abs(measureSlices[i].beatInMeasure - beatInMeasure);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      const target = measureSlices[bestIdx];
+      const attackMidis = new Set(target.notes.map((n) => n.midi));
+      const activeScoreNotes = score.notes.filter(
+        (n) => activeHands[n.hand] && activeVoiceKeys.has(n.voiceKey),
+      );
+      const sustained = getSustainedNotesAtBeat(activeScoreNotes, target.startBeat, attackMidis);
+
+      setCursorPos({ measure: target.measureNumber, beat: target.beatInMeasure });
+      setInspectedSlice({
+        slice: target,
+        nextSlice: measureSlices[bestIdx + 1],
+        sustained,
+      });
+      setNoteProgress({
+        progress: 0,
+        phase: 'idle',
+        label: `Preview m.${target.measureNumber} — ${target.notes.map((n) => n.pitchName).join(' + ')}`,
+        holdingMidis: new Set(),
+        beatLabel: `m.${target.measureNumber} · beat ${(target.beatInMeasure + 1).toFixed(1).replace(/\.0$/, '')}`,
+      });
+    },
+    [cancelWaitHold, startMeasure, endMeasure, activeSlices, score, activeHands, activeVoiceKeys],
+  );
+
   // Compute expected, sustained (keep-holding), and lookahead notes for the 61-key guide
-  const currentSlice = activeSlices[currentSliceIdx];
-  const nextSlice = activeSlices[currentSliceIdx + 1];
+  const currentSlice = inspectedSlice?.slice ?? activeSlices[currentSliceIdx];
+  const nextSlice = inspectedSlice ? inspectedSlice.nextSlice : activeSlices[currentSliceIdx + 1];
   const expectedNotes: NoteEvent[] = currentSlice ? currentSlice.notes : [];
   const lookaheadNotes: NoteEvent[] = nextSlice ? nextSlice.notes : [];
   const sustainedNotes = useMemo(() => {
+    if (inspectedSlice) return inspectedSlice.sustained;
     if (!currentSlice) return [];
     const attackMidis = new Set(currentSlice.notes.map((n) => n.midi));
     return getSustainedNotesAtBeat(loopNotesActive, currentSlice.startBeat, attackMidis);
-  }, [currentSlice, loopNotesActive]);
+  }, [inspectedSlice, currentSlice, loopNotesActive]);
 
   const sustainedActiveMidis = useMemo(() => {
     if (pedalHeldMidis.size === 0) return pressedMidis;
@@ -2195,17 +2394,32 @@ export function App() {
             type="button"
             className={`btn btn-primary play-btn ${isPlaying ? 'playing' : ''}`}
             onClick={togglePlay}
-            title="Play / Pause (Space)"
+            title="Play / Stop (Space)"
           >
             {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-            <span>{isPlaying ? 'Stop' : 'Start Loop'}</span>
+            <span>{isPlaying ? 'Stop' : loopRepeat ? 'Play Loop' : 'Play'}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-pill ${loopRepeat ? 'active' : ''}`}
+            onClick={() => setLoopRepeat((v) => !v)}
+            aria-pressed={loopRepeat}
+            title={
+              loopRepeat
+                ? 'Loop ON (L): repeats automatically at the end of the selected bars. Click to stop after one pass for review.'
+                : 'Loop OFF (L): plays once and stops so you can review your marks on the score. Click to repeat continuously.'
+            }
+          >
+            <Repeat size={13} />
+            <span>Loop</span>
           </button>
 
           <button
             type="button"
             className="btn btn-icon"
             onClick={restartLoop}
-            title="Restart Loop (R)"
+            title="Restart from first bar (R)"
           >
             <RotateCcw size={15} />
           </button>
@@ -2538,6 +2752,14 @@ export function App() {
           >
             Score Fingers
           </button>
+          <button
+            type="button"
+            className={`chip ${showChordHints ? 'active' : ''}`}
+            onClick={() => setShowChordHints((v) => !v)}
+            title="Show arched harmonic chord hints (e.g. C maj, D min7/C, G7/B) above high-confidence chord & arpeggio spans"
+          >
+            Chords
+          </button>
 
           <button
             type="button"
@@ -2786,6 +3008,8 @@ export function App() {
           endMeasure={endMeasure}
           focusLoopOnly={focusLoopOnly}
           showScoreFingerings={showScoreFingerings}
+          showChordHints={showChordHints}
+          chordSpans={chordSpans}
           handFilter={handFilter}
           keyFifths={score.keySignature.fifths}
           noteMarks={sheetNoteMarks}
@@ -2794,6 +3018,7 @@ export function App() {
           cursorMeasureNumber={cursorPos.measure}
           cursorBeatInMeasure={cursorPos.beat}
           isPlaying={isPlaying}
+          onSeekToPosition={handleSheetSeek}
         />
       </main>
 
@@ -2870,7 +3095,7 @@ export function App() {
         <div className="keyboard-stage-header">
           <div className="muted small">{keyRange.label}</div>
           <div className="muted small">
-            Shortcuts: <code>Space</code> Play/Stop · <code>R</code> Restart · <code>[ ]</code> Shift Loop · <code>1/2/3</code> Mode
+            Shortcuts: <code>Space</code> Play/Stop · <code>L</code> Loop · <code>R</code> Restart · <code>[ ]</code> Shift Bars · <code>1/2/3</code> Mode
           </div>
         </div>
 
