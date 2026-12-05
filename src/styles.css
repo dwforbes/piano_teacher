@@ -373,24 +373,44 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 6px 16px;
+  gap: 10px;
+  padding: 0 16px;
+  height: 38px;
+  min-height: 38px;
+  max-height: 38px;
   background: #0b101c;
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  flex-shrink: 0;
 }
 
-.telemetry-left,
+.telemetry-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
 .telemetry-right {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
 }
 
 .piece-meta {
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 72px;
+  flex: 0 1 auto;
 }
 
 .piece-meta strong {
@@ -407,7 +427,9 @@ body,
   border: 1px solid rgba(251, 191, 36, 0.35);
   font-size: 11.5px;
   color: #fde68a;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .key-sig-name {
@@ -449,6 +471,8 @@ body,
   border: 1px solid rgba(56, 189, 248, 0.45);
   background: rgba(56, 189, 248, 0.12);
   color: #bae6fd;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: filter 0.12s;
 }
 
@@ -694,6 +718,8 @@ body,
   color: #ddd6fe;
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .countin-badge {
@@ -703,6 +729,8 @@ body,
   padding: 2px 10px;
   border-radius: 999px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .live-pill {
@@ -713,6 +741,11 @@ body,
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .live-pill.tone-good {
@@ -737,6 +770,8 @@ body,
   padding: 3px 9px;
   font-size: 12px;
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .stat-chip strong {
@@ -792,22 +827,29 @@ body,
 /* ---- Note & Beat Progress Strip ---- */
 .note-progress-strip {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: minmax(0, auto) minmax(90px, 1fr) auto;
   align-items: center;
   gap: 12px;
   max-width: 1320px;
+  height: 34px;
+  min-height: 34px;
+  max-height: 34px;
   margin: 0 auto 8px;
-  padding: 6px 10px;
+  padding: 0 10px;
   background: #111827;
   border: 1px solid var(--border);
   border-radius: 8px;
+  overflow: hidden;
 }
 
 .note-progress-meta {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
 }
 
 .progress-phase-pill {

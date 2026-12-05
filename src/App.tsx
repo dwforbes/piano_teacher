@@ -2561,7 +2561,7 @@ export function App() {
       {/* Live Scoreboard & Telemetry Bar */}
       <section className="telemetry-bar">
         <div className="telemetry-left">
-          <span className="piece-meta">
+          <span className="piece-meta" title={`${score.title} · ${score.composer}`}>
             <strong>{score.title}</strong> · {score.composer}
           </span>
           <span
