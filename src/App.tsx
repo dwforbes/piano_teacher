@@ -73,6 +73,12 @@ import {
   audioEngine,
 } from './engine/audioEngine';
 import {
+  ReferencePitchId,
+  TEMPERAMENT_MAP,
+  TEMPERAMENT_OPTIONS,
+  TemperamentId,
+} from './engine/temperament';
+import {
   RhythmScoringSession,
   VelocitySample,
   buildWaitModeSummary,
@@ -134,6 +140,10 @@ export function App() {
   const [lastRawMidi, setLastRawMidi] = useState<MidiRawSignal | null>(null);
   const [midiActionToast, setMidiActionToast] = useState<string | null>(null);
   const [instrumentId, setInstrumentId] = useState<SoundInstrumentId>(initialSettings.instrumentId);
+  const [temperamentId, setTemperamentId] = useState<TemperamentId>(initialSettings.temperamentId);
+  const [referencePitch, setReferencePitch] = useState<ReferencePitchId>(
+    initialSettings.referencePitch,
+  );
   const [loadingInstrument, setLoadingInstrument] = useState(false);
 
   // ---- Practice settings ----
@@ -629,6 +639,8 @@ export function App() {
   useEffect(() => {
     saveUserSettings({
       instrumentId,
+      temperamentId,
+      referencePitch,
       mode,
       handFilter,
       loopRepeat,
@@ -657,6 +669,8 @@ export function App() {
     });
   }, [
     instrumentId,
+    temperamentId,
+    referencePitch,
     mode,
     handFilter,
     loopRepeat,
@@ -684,6 +698,12 @@ export function App() {
     selectedStarterId,
     initialSettings.selectedStarterId,
   ]);
+
+  // Keep audio engine synchronized with the selected historical temperament & concert pitch
+  useEffect(() => {
+    audioEngine.setTemperament(temperamentId);
+    audioEngine.setReferencePitch(referencePitch);
+  }, [temperamentId, referencePitch]);
 
   // Restore saved instrument voice (e.g. Concert Grand Piano / Harpsichord) on mount
   useEffect(() => {
@@ -1154,7 +1174,15 @@ export function App() {
       restartLoopFnRef.current?.(tempoPercentRef.current, beatNow);
     }, 55);
     return () => window.clearTimeout(timer);
-  }, [tempoPercent, metronomeOn, metronomeSubdivide, backingOn, expressiveTempo]);
+  }, [
+    tempoPercent,
+    metronomeOn,
+    metronomeSubdivide,
+    backingOn,
+    expressiveTempo,
+    temperamentId,
+    referencePitch,
+  ]);
 
   // Steady reference metronome pulse during Wait Mode (no count-in, never drags the player forward)
   useEffect(() => {
@@ -2333,6 +2361,40 @@ export function App() {
               ))}
             </select>
             {loadingInstrument && <span className="loading-dot">Loading...</span>}
+          </div>
+
+          <div
+            className={`tuning-pill ${
+              temperamentId !== 'equal' || referencePitch !== '440' ? 'is-historical' : ''
+            }`}
+            title={`${TEMPERAMENT_MAP[temperamentId].label} (${
+              referencePitch === '415' ? 'Baroque A=415 Hz' : 'Modern A=440 Hz'
+            }): ${TEMPERAMENT_MAP[temperamentId].description}`}
+          >
+            <select
+              className="tuning-select"
+              value={temperamentId}
+              aria-label="Musical temperament tuning"
+              onChange={(e) => setTemperamentId(e.target.value as TemperamentId)}
+            >
+              {TEMPERAMENT_OPTIONS.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`pitch-ref-btn ${referencePitch === '415' ? 'baroque' : ''}`}
+              onClick={() => setReferencePitch((p) => (p === '440' ? '415' : '440'))}
+              title={
+                referencePitch === '415'
+                  ? 'Baroque concert pitch (A=415 Hz, ~1 semitone lower). Click for modern A=440 Hz.'
+                  : 'Modern concert pitch (A=440 Hz). Click to switch to Baroque A=415 Hz.'
+              }
+            >
+              A={referencePitch}
+            </button>
           </div>
 
           <div className={`midi-pill status-${midiStatus}`} title={midiError || 'Web MIDI Device'}>

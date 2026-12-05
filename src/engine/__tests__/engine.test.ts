@@ -9,6 +9,7 @@ import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
 import { analyzeScoreChords, describeChordSpan } from '../chordAnalyzer';
 import { analyzeScoreStructure } from '../structureAnalyzer';
+import { TEMPERAMENT_OPTIONS, getMidiDetuneCents } from '../temperament';
 import {
   getDefaultAlesisQx61Bindings,
   isNoteBoundToAction,
@@ -904,5 +905,54 @@ describe('analyzeScoreStructure (duplication, per-hand carryover & transposed mo
     expect(motif!.occurrences.length).toBe(3);
     expect(motif!.occurrences.map((o) => o.transposeSemitones)).toEqual([0, 7, 5]);
     expect(motif!.occurrences[1].startBeatInMeasure).toBe(1);
+  });
+});
+
+describe('historical temperaments & Baroque concert pitch', () => {
+  const intervalCents = (
+    lowMidi: number,
+    highMidi: number,
+    temp: (typeof TEMPERAMENT_OPTIONS)[number]['id'],
+  ) =>
+    (highMidi - lowMidi) * 100 +
+    getMidiDetuneCents(highMidi, temp, '440') -
+    getMidiDetuneCents(lowMidi, temp, '440');
+
+  it('anchors A4 at exact 0 cents across every temperament and shifts accurately to A=415 Hz', () => {
+    for (const t of TEMPERAMENT_OPTIONS) {
+      expect(getMidiDetuneCents(69, t.id, '440')).toBeCloseTo(0, 4);
+      const baroqueCents = getMidiDetuneCents(69, t.id, '415');
+      const hz = 440 * Math.pow(2, baroqueCents / 1200);
+      expect(hz).toBeCloseTo(415, 2);
+    }
+  });
+
+  it('produces exact historical major thirds and fifths for Kirnberger III, Werckmeister III, Vallotti, and Meantone', () => {
+    const PURE_M3 = 1200 * Math.log2(5 / 4); // 386.3137c
+    const PURE_P5 = 1200 * Math.log2(3 / 2); // 701.9550c
+
+    // Kirnberger III: pure 5:4 C-E major third & pure E-B fifth
+    expect(intervalCents(60, 64, 'kirnberger_iii')).toBeCloseTo(PURE_M3, 2);
+    expect(intervalCents(64, 71, 'kirnberger_iii')).toBeCloseTo(PURE_P5, 2);
+
+    // Quarter-comma meantone: pure 5:4 thirds across C-E, G-B, D-F#
+    expect(intervalCents(60, 64, 'meantone_quarter')).toBeCloseTo(PURE_M3, 2);
+    expect(intervalCents(67, 71, 'meantone_quarter')).toBeCloseTo(PURE_M3, 2);
+    expect(intervalCents(62, 66, 'meantone_quarter')).toBeCloseTo(PURE_M3, 2);
+
+    // Werckmeister III: C-E = 390.225c (400 - 3/4 Pyth comma + 4*(P5-700)), pure A-E fifth
+    expect(intervalCents(60, 64, 'werckmeister_iii')).toBeCloseTo(390.225, 2);
+    expect(intervalCents(69, 76, 'werckmeister_iii')).toBeCloseTo(PURE_P5, 2);
+
+    // Vallotti: symmetric 392.18c thirds on F-A, C-E, G-B and pure B-F# fifth
+    expect(intervalCents(60, 64, 'vallotti')).toBeCloseTo(392.18, 2);
+    expect(intervalCents(65, 69, 'vallotti')).toBeCloseTo(392.18, 2);
+    expect(intervalCents(67, 71, 'vallotti')).toBeCloseTo(392.18, 2);
+    expect(intervalCents(59, 66, 'vallotti')).toBeCloseTo(PURE_P5, 2);
+
+    // Bach/Lehman: 392.18c C-E major third and pure E-B, B-F#, F#-C# fifths
+    expect(intervalCents(60, 64, 'bach_lehman')).toBeCloseTo(392.18, 2);
+    expect(intervalCents(64, 71, 'bach_lehman')).toBeCloseTo(PURE_P5, 2);
+    expect(intervalCents(59, 66, 'bach_lehman')).toBeCloseTo(PURE_P5, 2);
   });
 });

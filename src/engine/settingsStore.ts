@@ -1,8 +1,11 @@
 import { ColorMode, HandFilter, HintMode, PracticeMode } from '../types/music';
 import { INSTRUMENT_OPTIONS, SoundInstrumentId } from './audioEngine';
+import { ReferencePitchId, TEMPERAMENT_OPTIONS, TemperamentId } from './temperament';
 
 export interface UserSettings {
   instrumentId: SoundInstrumentId;
+  temperamentId: TemperamentId;
+  referencePitch: ReferencePitchId;
   mode: PracticeMode;
   handFilter: HandFilter;
   loopRepeat: boolean;
@@ -32,6 +35,8 @@ export interface UserSettings {
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   instrumentId: 'synth_piano',
+  temperamentId: 'equal',
+  referencePitch: '440',
   mode: 'wait',
   handFilter: 'both',
   loopRepeat: false,
@@ -62,6 +67,8 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
 const SETTINGS_STORAGE_KEY = 'clavierlab_settings_v1';
 
 const VALID_INSTRUMENTS = new Set<string>(INSTRUMENT_OPTIONS.map((o) => o.id));
+const VALID_TEMPERAMENTS = new Set<string>(TEMPERAMENT_OPTIONS.map((t) => t.id));
+const VALID_PITCHES = new Set<string>(['440', '415']);
 const VALID_MODES = new Set<string>(['wait', 'rhythm', 'listen']);
 const VALID_HAND_FILTERS = new Set<string>(['both', 'RH', 'LH']);
 const VALID_KEY_RANGES = new Set<string>(['61', '76', '88']);
@@ -79,6 +86,14 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.instrumentId === 'string' && VALID_INSTRUMENTS.has(parsed.instrumentId)
           ? (parsed.instrumentId as SoundInstrumentId)
           : DEFAULT_USER_SETTINGS.instrumentId,
+      temperamentId:
+        typeof parsed.temperamentId === 'string' && VALID_TEMPERAMENTS.has(parsed.temperamentId)
+          ? (parsed.temperamentId as TemperamentId)
+          : DEFAULT_USER_SETTINGS.temperamentId,
+      referencePitch:
+        typeof parsed.referencePitch === 'string' && VALID_PITCHES.has(parsed.referencePitch)
+          ? (parsed.referencePitch as ReferencePitchId)
+          : DEFAULT_USER_SETTINGS.referencePitch,
       mode:
         typeof parsed.mode === 'string' && VALID_MODES.has(parsed.mode)
           ? (parsed.mode as PracticeMode)

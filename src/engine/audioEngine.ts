@@ -1,4 +1,9 @@
 import { CacheStorage, ElectricPiano, Soundfont, SplendidGrandPiano, Versilian } from 'smplr';
+import {
+  ReferencePitchId,
+  TemperamentId,
+  getMidiDetuneCents,
+} from './temperament';
 
 export type SoundInstrumentId =
   | 'synth_piano'
@@ -91,12 +96,13 @@ interface SampledPlayer {
     time?: number;
     duration?: number;
     velocity?: number;
+    detune?: number;
   }): (time?: number) => void;
   stop(sample?: number | string | { stopId?: string | number; time?: number }): void;
 }
 
-function midiToFreq(midi: number): number {
-  return 440 * Math.pow(2, (midi - 69) / 12);
+function midiToFreq(midi: number, detuneCents = 0): number {
+  return 440 * Math.pow(2, (midi - 69 + detuneCents / 100) / 12);
 }
 
 /**
@@ -120,6 +126,8 @@ export class PianoAudioEngine {
   private loadedPlayers = new Map<SoundInstrumentId, SampledPlayer>();
   private loadingPromises = new Map<SoundInstrumentId, Promise<SampledPlayer>>();
   private currentInstrument: SoundInstrumentId = 'synth_piano';
+  private temperament: TemperamentId = 'equal';
+  private referencePitch: ReferencePitchId = '440';
   private volume = 0.75;
 
   public ensureContext(): AudioContext {
@@ -169,6 +177,26 @@ export class PianoAudioEngine {
 
   public getInstrument(): SoundInstrumentId {
     return this.currentInstrument;
+  }
+
+  public setTemperament(id: TemperamentId): void {
+    this.temperament = id;
+  }
+
+  public getTemperament(): TemperamentId {
+    return this.temperament;
+  }
+
+  public setReferencePitch(ref: ReferencePitchId): void {
+    this.referencePitch = ref;
+  }
+
+  public getReferencePitch(): ReferencePitchId {
+    return this.referencePitch;
+  }
+
+  private getDetuneCents(midi: number): number {
+    return getMidiDetuneCents(midi, this.temperament, this.referencePitch);
   }
 
   public isInstrumentLoaded(id: SoundInstrumentId): boolean {
@@ -314,6 +342,7 @@ export class PianoAudioEngine {
       this.activeLiveVoices.delete(midi);
     }
 
+    const detune = this.getDetuneCents(midi);
     const sampled = this.loadedPlayers.get(this.currentInstrument);
     if (sampled) {
       // Harpsichords & pipe/positive organs have naturally consistent touch dynamics
@@ -323,6 +352,7 @@ export class PianoAudioEngine {
       const stopFn = sampled.start({
         note: midi,
         velocity: Math.round(Math.max(18, Math.min(127, effectiveVel * 127))),
+        detune,
       });
       this.activeLiveVoices.set(midi, {
         stop: () => stopFn(),
@@ -332,8 +362,8 @@ export class PianoAudioEngine {
 
     const voice =
       this.currentInstrument === 'synth_harpsichord'
-        ? this.createHarpsichordSynthVoice(ctx, midi, velocity, ctx.currentTime)
-        : this.createPianoSynthVoice(ctx, midi, velocity, ctx.currentTime);
+        ? this.createHarpsichordSynthVoice(ctx, midi, velocity, ctx.currentTime, undefined, detune)
+        : this.createPianoSynthVoice(ctx, midi, velocity, ctx.currentTime, undefined, detune);
     this.activeLiveVoices.set(midi, voice);
   }
 
@@ -361,6 +391,7 @@ export class PianoAudioEngine {
     const safeStart = Math.max(ctx.currentTime, startTimeSec);
     const safeDur = Math.max(0.05, durationSec);
 
+    const detune = this.getDetuneCents(midi);
     const sampled = this.loadedPlayers.get(this.currentInstrument);
     if (sampled) {
       const stopFn = sampled.start({
@@ -368,6 +399,7 @@ export class PianoAudioEngine {
         time: safeStart,
         duration: safeDur,
         velocity: Math.round(Math.max(18, Math.min(127, velocity * 127))),
+        detune,
       });
       this.scheduledStops.push(() => stopFn());
       return;
@@ -375,8 +407,8 @@ export class PianoAudioEngine {
 
     const voice =
       this.currentInstrument === 'synth_harpsichord'
-        ? this.createHarpsichordSynthVoice(ctx, midi, velocity, safeStart, safeDur)
-        : this.createPianoSynthVoice(ctx, midi, velocity, safeStart, safeDur);
+        ? this.createHarpsichordSynthVoice(ctx, midi, velocity, safeStart, safeDur, detune)
+        : this.createPianoSynthVoice(ctx, midi, velocity, safeStart, safeDur, detune);
     this.scheduledStops.push(() => voice.stop(0.03));
   }
 
@@ -494,8 +526,9 @@ export class PianoAudioEngine {
     velocity: number,
     startTime: number,
     fixedDurationSec?: number,
+    detuneCents = 0,
   ): ActiveVoice {
-    const freq = midiToFreq(midi);
+    const freq = midiToFreq(midi, detuneCents);
     const outNode = this.compressor ?? ctx.destination;
 
     const noteGain = ctx.createGain();
@@ -605,8 +638,9 @@ export class PianoAudioEngine {
     velocity: number,
     startTime: number,
     fixedDurationSec?: number,
+    detuneCents = 0,
   ): ActiveVoice {
-    const freq = midiToFreq(midi);
+    const freq = midiToFreq(midi, detuneCents);
     const outNode = this.compressor ?? ctx.destination;
 
     const noteGain = ctx.createGain();
