@@ -2,10 +2,8 @@ import {
   MeasureVoiceSpec,
   SimpleNote,
   buildHolidayGrandStaffXml,
-  buildFullCarolOfTheBellsXml,
   buildFullJesuJoyXml,
   buildFullSilentNightXml,
-  buildFullSugarPlumXml,
 } from './holidayScores';
 
 export type ScoreTier =
@@ -76,262 +74,6 @@ function buildOdeToJoyXml(): string {
     beatType: 4,
     divisions: 2,
     tempoBpm: 100,
-    measures,
-  });
-}
-
-/**
- * TIER 1B: Johann Pachelbel — Canon in D (Progressive Concert Piano Arrangement, 33 mm., D major, 4/4)
- * 8 full 4-bar ground bass variations + final cadence:
- * Half-note Theme -> 2-Voice Canon -> Quarter Counterpoint -> Broken 8th Arpeggios ->
- * Flowing Melodic Climax -> Running 8th-Note Waves -> Syncopated Chimes -> Calm Reprise & Cadence
- */
-function buildPachelbelCanonXml(): string {
-  const e = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 1, type: 'eighth' });
-  const q = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 2, type: 'quarter' });
-  const h = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 4, type: 'half' });
-  const w = (pitch: string | undefined): SimpleNote => ({ pitch, dur: 8, type: 'whole' });
-
-  const bassBar = (cycleIdx: 0 | 1 | 2 | 3): MeasureVoiceSpec => {
-    const pairs: Array<[string, string]> = [
-      ['D3', 'A2'],
-      ['B2', 'F#2'],
-      ['G2', 'D2'],
-      ['G2', 'A2'],
-    ];
-    const [p1, p2] = pairs[cycleIdx];
-    return { voice: 3, staff: 2, notes: [h(p1), h(p2)] };
-  };
-
-  const bassArp = (cycleIdx: 0 | 1 | 2 | 3): MeasureVoiceSpec => {
-    const pats: Array<[string, string, string, string]> = [
-      ['D2', 'A2', 'A2', 'E3'],
-      ['B2', 'F#3', 'F#2', 'C#3'],
-      ['G2', 'D3', 'D2', 'A2'],
-      ['G2', 'D3', 'A2', 'E3'],
-    ];
-    const [a, b, c, d] = pats[cycleIdx];
-    return { voice: 3, staff: 2, notes: [q(a), q(b), q(c), q(d)] };
-  };
-
-  const measures: MeasureVoiceSpec[][] = [
-    // Var 1 (mm. 1–4): Pure Half-Note Theme
-    [{ voice: 1, staff: 1, notes: [h('F#4'), h('E4')] }, bassBar(0)],
-    [{ voice: 1, staff: 1, notes: [h('D4'), h('C#4')] }, bassBar(1)],
-    [{ voice: 1, staff: 1, notes: [h('B3'), h('A3')] }, bassBar(2)],
-    [{ voice: 1, staff: 1, notes: [h('B3'), h('C#4')] }, bassBar(3)],
-
-    // Var 2 (mm. 5–8): 2-Voice Canon in RH over Ground Bass
-    [{ voice: 1, staff: 1, notes: [h('D5'), h('C#5')] }, { voice: 2, staff: 1, notes: [h('F#4'), h('E4')] }, bassBar(0)],
-    [{ voice: 1, staff: 1, notes: [h('B4'), h('A4')] }, { voice: 2, staff: 1, notes: [h('D4'), h('C#4')] }, bassBar(1)],
-    [{ voice: 1, staff: 1, notes: [h('G4'), h('F#4')] }, { voice: 2, staff: 1, notes: [h('B3'), h('A3')] }, bassBar(2)],
-    [{ voice: 1, staff: 1, notes: [h('G4'), h('E4')] }, { voice: 2, staff: 1, notes: [h('B3'), h('C#4')] }, bassBar(3)],
-
-    // Var 3 (mm. 9–12): Quarter-Note Counterpoint
-    [{ voice: 1, staff: 1, notes: [q('F#4'), q('D4'), q('E4'), q('C#4')] }, bassBar(0)],
-    [{ voice: 1, staff: 1, notes: [q('D4'), q('F#4'), q('A4'), q('F#4')] }, bassBar(1)],
-    [{ voice: 1, staff: 1, notes: [q('G4'), q('B4'), q('A4'), q('F#4')] }, bassBar(2)],
-    [{ voice: 1, staff: 1, notes: [q('G4'), q('B4'), q('A4'), q('C#5')] }, bassBar(3)],
-
-    // Var 4 (mm. 13–16): Classic 8th-Note Broken Arpeggios
-    [{ voice: 1, staff: 1, notes: [e('D5'), e('F#4'), e('A4'), e('D5'), e('C#5'), e('E4'), e('A4'), e('C#5')] }, bassBar(0)],
-    [{ voice: 1, staff: 1, notes: [e('B4'), e('D4'), e('F#4'), e('B4'), e('A4'), e('C#4'), e('F#4'), e('A4')] }, bassBar(1)],
-    [{ voice: 1, staff: 1, notes: [e('G4'), e('B3'), e('D4'), e('G4'), e('F#4'), e('A3'), e('D4'), e('F#4')] }, bassBar(2)],
-    [{ voice: 1, staff: 1, notes: [e('G4'), e('B3'), e('D4'), e('G4'), e('E4'), e('A3'), e('C#4'), e('E4')] }, bassBar(3)],
-
-    // Var 5 (mm. 17–20): Soaring Singing Melody
-    [{ voice: 1, staff: 1, notes: [q('F#5'), e('D5'), e('E5'), q('C#5'), e('A4'), e('B4')] }, bassArp(0)],
-    [{ voice: 1, staff: 1, notes: [q('D5'), e('B4'), e('C#5'), q('A4'), e('F#4'), e('G4')] }, bassArp(1)],
-    [{ voice: 1, staff: 1, notes: [e('B4'), e('G4'), e('A4'), e('B4'), e('A4'), e('F#4'), e('G4'), e('A4')] }, bassArp(2)],
-    [{ voice: 1, staff: 1, notes: [e('B4'), e('G4'), e('A4'), e('B4'), e('C#5'), e('A4'), e('B4'), e('C#5')] }, bassArp(3)],
-
-    // Var 6 (mm. 21–24): Running 8th-Note Scalar Waves (Classic Violin Climax)
-    [{ voice: 1, staff: 1, notes: [e('D5'), e('E5'), e('F#5'), e('D5'), e('E5'), e('C#5'), e('A4'), e('E5')] }, bassArp(0)],
-    [{ voice: 1, staff: 1, notes: [e('D5'), e('B4'), e('F#4'), e('D5'), e('C#5'), e('A4'), e('F#4'), e('C#5')] }, bassArp(1)],
-    [{ voice: 1, staff: 1, notes: [e('B4'), e('G4'), e('D4'), e('B4'), e('A4'), e('F#4'), e('D4'), e('A4')] }, bassArp(2)],
-    [{ voice: 1, staff: 1, notes: [e('B4'), e('D5'), e('G5'), e('D5'), e('E5'), e('C#5'), e('A4'), e('G4')] }, bassArp(3)],
-
-    // Var 7 (mm. 25–28): High Singing Octave-Lifted Climax
-    [{ voice: 1, staff: 1, notes: [q('F#5'), e('E5'), e('D5'), q('E5'), e('C#5'), e('A4')] }, bassArp(0)],
-    [{ voice: 1, staff: 1, notes: [q('D5'), e('C#5'), e('B4'), q('C#5'), e('A4'), e('F#4')] }, bassArp(1)],
-    [{ voice: 1, staff: 1, notes: [q('B4'), e('A4'), e('G4'), q('A4'), e('F#4'), e('D4')] }, bassArp(2)],
-    [{ voice: 1, staff: 1, notes: [q('G4'), e('A4'), e('B4'), q('C#5'), e('B4'), e('A4')] }, bassArp(3)],
-
-    // Var 8 (mm. 29–32): Peaceful Reprise of 2-Voice Canon
-    [{ voice: 1, staff: 1, notes: [h('D5'), h('C#5')] }, { voice: 2, staff: 1, notes: [h('F#4'), h('E4')] }, bassBar(0)],
-    [{ voice: 1, staff: 1, notes: [h('B4'), h('A4')] }, { voice: 2, staff: 1, notes: [h('D4'), h('C#4')] }, bassBar(1)],
-    [{ voice: 1, staff: 1, notes: [h('G4'), h('F#4')] }, { voice: 2, staff: 1, notes: [h('B3'), h('A3')] }, bassBar(2)],
-    [{ voice: 1, staff: 1, notes: [h('G4'), h('E4')] }, { voice: 2, staff: 1, notes: [h('B3'), h('C#4')] }, bassBar(3)],
-
-    // m. 33: Final D Major Cadence
-    [
-      {
-        voice: 1,
-        staff: 1,
-        notes: [
-          w('D5'),
-          { pitch: 'F#4', dur: 8, type: 'whole', chord: true },
-          { pitch: 'A4', dur: 8, type: 'whole', chord: true },
-        ],
-      },
-      {
-        voice: 3,
-        staff: 2,
-        notes: [
-          w('D2'),
-          { pitch: 'D3', dur: 8, type: 'whole', chord: true },
-        ],
-      },
-    ],
-  ];
-
-  return buildHolidayGrandStaffXml({
-    title: 'Canon in D — Full Progressive Concert Arrangement',
-    composer: 'Johann Pachelbel',
-    fifths: 2,
-    beats: 4,
-    beatType: 4,
-    divisions: 2,
-    tempoBpm: 66,
-    measures,
-  });
-}
-
-/**
- * TIER 3C: J.S. Bach — Air on the G String (BWV 1068, Complete Section A + B, 18 mm., 4 Voices, D major, 4/4)
- * Divisions = 4 (16th=1, 8th=2, quarter=4, dotted-quarter=6, half=8, dotted-half=12, whole=16)
- */
-function buildAirOnGStringXml(): string {
-  const s = (pitch: string): SimpleNote => ({ pitch, dur: 1, type: '16th' });
-  const e = (pitch: string, tieStop = false): SimpleNote => ({ pitch, dur: 2, type: 'eighth', tieStop });
-  const q = (pitch: string): SimpleNote => ({ pitch, dur: 4, type: 'quarter' });
-  const qd = (pitch: string): SimpleNote => ({ pitch, dur: 6, type: 'quarter', dot: true });
-  const h = (pitch: string): SimpleNote => ({ pitch, dur: 8, type: 'half' });
-  const hd = (pitch: string): SimpleNote => ({ pitch, dur: 12, type: 'half', dot: true });
-  const w = (pitch: string, tieStart = false): SimpleNote => ({ pitch, dur: 16, type: 'whole', tieStart });
-
-  const measures: MeasureVoiceSpec[][] = [
-    // ---- Section A (mm. 1–6) ----
-    [
-      { voice: 1, staff: 1, notes: [w('F#5', true)] },
-      { voice: 2, staff: 1, notes: [h('D5'), h('D5')] },
-      { voice: 3, staff: 2, notes: [h('A3'), h('A3')] },
-      { voice: 4, staff: 2, notes: [e('D3'), e('D2'), e('C#3'), e('C#2'), e('B2'), e('B2'), e('A2'), e('A2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [e('F#5', true), s('B4'), s('C#5'), e('D5'), s('E5'), s('D5'), e('C#5'), e('B4'), q('A4')] },
-      { voice: 2, staff: 1, notes: [h('B4'), h('A4')] },
-      { voice: 3, staff: 2, notes: [h('E3'), h('E3')] },
-      { voice: 4, staff: 2, notes: [e('G#2'), e('G#2'), e('E2'), e('E2'), e('A2'), e('G2'), e('F#2'), e('E2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [h('D5'), e('D5'), s('C5'), s('B4'), e('A4'), e('G4')] },
-      { voice: 2, staff: 1, notes: [h('A4'), h('G4')] },
-      { voice: 3, staff: 2, notes: [h('F#3'), h('D3')] },
-      { voice: 4, staff: 2, notes: [e('D2'), e('D3'), e('C3'), e('C2'), e('B2'), e('A2'), e('G2'), e('F#2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [qd('B4'), e('C#5'), e('D5'), e('B4'), e('A4'), e('G#4')] },
-      { voice: 2, staff: 1, notes: [q('G4'), q('G#4'), q('A4'), q('E4')] },
-      { voice: 3, staff: 2, notes: [h('D3'), h('C#3')] },
-      { voice: 4, staff: 2, notes: [e('G2'), e('G2'), e('G#2'), e('G#2'), e('A2'), e('A2'), e('E2'), e('E2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [q('A4'), e('B4'), e('C#5'), e('D5'), e('C#5'), e('B4'), e('A4')] },
-      { voice: 2, staff: 1, notes: [h('F#4'), h('G#4')] },
-      { voice: 3, staff: 2, notes: [h('D3'), h('E3')] },
-      { voice: 4, staff: 2, notes: [e('F#2'), e('F#2'), e('D#2'), e('D#2'), e('E2'), e('D2'), e('C#2'), e('B2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [w('A4')] },
-      { voice: 2, staff: 1, notes: [w('E4')] },
-      { voice: 3, staff: 2, notes: [w('C#3')] },
-      { voice: 4, staff: 2, notes: [h('A2'), h('A2')] },
-    ],
-
-    // ---- Section B (mm. 7–18): Modulating through A major -> B minor -> G major -> D major ----
-    [
-      { voice: 1, staff: 1, notes: [h('C#5'), q('E5'), e('D5'), e('C#5')] },
-      { voice: 2, staff: 1, notes: [h('A4'), h('A4')] },
-      { voice: 3, staff: 2, notes: [h('E3'), h('E3')] },
-      { voice: 4, staff: 2, notes: [e('A2'), e('A3'), e('G3'), e('G2'), e('F#2'), e('F#3'), e('E3'), e('E2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [qd('B4'), e('C#5'), e('D5'), e('E5'), e('F#5'), e('D5')] },
-      { voice: 2, staff: 1, notes: [h('G4'), h('F#4')] },
-      { voice: 3, staff: 2, notes: [h('D3'), h('D3')] },
-      { voice: 4, staff: 2, notes: [e('D2'), e('D3'), e('C#3'), e('C#2'), e('B2'), e('A2'), e('G2'), e('F#2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [h('G5'), e('F#5'), e('E5'), e('D5'), e('C#5')] },
-      { voice: 2, staff: 1, notes: [h('B4'), h('A#4')] },
-      { voice: 3, staff: 2, notes: [h('E3'), h('F#3')] },
-      { voice: 4, staff: 2, notes: [e('E2'), e('E3'), e('D3'), e('D2'), e('C#2'), e('C#3'), e('F#2'), e('E2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [qd('D5'), e('C#5'), h('B4')] },
-      { voice: 2, staff: 1, notes: [h('F#4'), h('F#4')] },
-      { voice: 3, staff: 2, notes: [h('D3'), h('D3')] },
-      { voice: 4, staff: 2, notes: [e('B2'), e('A2'), e('G2'), e('F#2'), e('E2'), e('F#2'), e('G2'), e('E2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [w('E5', true)] },
-      { voice: 2, staff: 1, notes: [h('B4'), h('C#5')] },
-      { voice: 3, staff: 2, notes: [h('G3'), h('G3')] },
-      { voice: 4, staff: 2, notes: [e('A2'), e('A3'), e('G3'), e('G2'), e('F#2'), e('E2'), e('D2'), e('C#2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [e('E5', true), s('D5'), s('C#5'), e('D5'), e('B4'), q('A4'), q('G4')] },
-      { voice: 2, staff: 1, notes: [h('A4'), h('E4')] },
-      { voice: 3, staff: 2, notes: [h('F#3'), h('C#3')] },
-      { voice: 4, staff: 2, notes: [e('D2'), e('D3'), e('B2'), e('B2'), e('C#3'), e('A2'), e('E3'), e('A2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [w('F#5', true)] },
-      { voice: 2, staff: 1, notes: [h('D5'), h('D5')] },
-      { voice: 3, staff: 2, notes: [h('A3'), h('A3')] },
-      { voice: 4, staff: 2, notes: [e('D3'), e('D2'), e('C3'), e('C2'), e('B2'), e('B2'), e('A2'), e('A2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [e('F#5', true), s('G5'), s('F#5'), e('E5'), e('D5'), e('C#5'), e('B4'), q('A4')] },
-      { voice: 2, staff: 1, notes: [h('B4'), h('G4')] },
-      { voice: 3, staff: 2, notes: [h('G3'), h('E3')] },
-      { voice: 4, staff: 2, notes: [e('G2'), e('G3'), e('F#3'), e('E3'), e('A2'), e('A3'), e('G3'), e('F#3')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [qd('B4'), e('C#5'), e('D5'), e('E5'), e('F#5'), e('G5')] },
-      { voice: 2, staff: 1, notes: [h('G4'), h('A4')] },
-      { voice: 3, staff: 2, notes: [h('D3'), h('D3')] },
-      { voice: 4, staff: 2, notes: [e('G2'), e('F#2'), e('E2'), e('D2'), e('C#2'), e('D2'), e('E2'), e('F#2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [h('E5'), e('F#5'), e('E5'), e('D5'), e('C#5')] },
-      { voice: 2, staff: 1, notes: [h('B4'), h('A4')] },
-      { voice: 3, staff: 2, notes: [h('G3'), h('E3')] },
-      { voice: 4, staff: 2, notes: [e('G2'), e('E2'), e('A2'), e('G2'), e('F#2'), e('G2'), e('A2'), e('A2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [h('D5'), q('E5'), q('C#5')] },
-      { voice: 2, staff: 1, notes: [h('A4'), h('G4')] },
-      { voice: 3, staff: 2, notes: [h('F#3'), h('E3')] },
-      { voice: 4, staff: 2, notes: [e('B2'), e('G2'), e('A2'), e('A2'), e('A2'), e('G2'), e('F#2'), e('E2')] },
-    ],
-    [
-      { voice: 1, staff: 1, notes: [hd('D5'), q('D5')] },
-      { voice: 2, staff: 1, notes: [w('F#4')] },
-      { voice: 3, staff: 2, notes: [w('A3')] },
-      { voice: 4, staff: 2, notes: [h('D2'), h('D3')] },
-    ],
-  ];
-
-  return buildHolidayGrandStaffXml({
-    title: 'Air on the G String (BWV 1068) — Complete 4-Voice Arrangement',
-    composer: 'Johann Sebastian Bach',
-    fifths: 2,
-    beats: 4,
-    beatType: 4,
-    divisions: 4,
-    tempoBpm: 54,
     measures,
   });
 }
@@ -444,10 +186,10 @@ export const STARTER_SCORES: StarterScore[] = [
   {
     id: 'starter_pachelbel_canon',
     tier: 'Tier 1 · Foundations',
-    label: 'Pachelbel — Canon in D (Full Concert · 33 mm)',
-    subtitle: '33 mm · D major · 8 Progressive Variations',
-    difficultyScore: 37,
-    xml: buildPachelbelCanonXml(),
+    label: 'Pachelbel — Canon in D (Complete · 102 mm)',
+    subtitle: '102 mm · D major · Authentic Concert Piano Transcription',
+    difficultyScore: 48,
+    url: '/scores/pachelbel-canon-in-d.musicxml',
   },
   {
     id: 'starter_clementi_36_1',
@@ -608,10 +350,10 @@ export const STARTER_SCORES: StarterScore[] = [
   {
     id: 'starter_air_g_string',
     tier: 'Tier 3 · Counterpoint Bridge',
-    label: 'Bach — Air on the G String, BWV 1068 (Complete · 18 mm)',
-    subtitle: '18 mm · D major · Complete Section A + B (4 Voices)',
-    difficultyScore: 60,
-    xml: buildAirOnGStringXml(),
+    label: 'Bach — Air on the G String, BWV 1068 (Complete · 37 mm)',
+    subtitle: '37 mm · G major · Authentic Solo Piano Transcription',
+    difficultyScore: 56,
+    url: '/scores/bach-air-on-g-string.musicxml',
   },
   {
     id: 'starter_bwv999',
@@ -684,18 +426,18 @@ export const STARTER_SCORES: StarterScore[] = [
   {
     id: 'holiday_carol_bells',
     tier: 'Holiday & Winter Classics',
-    label: 'Carol of the Bells (Full Concert · 52 mm)',
-    subtitle: '52 mm · G minor · All Sections, Hand-Swap & Coda',
-    difficultyScore: 39,
-    xml: buildFullCarolOfTheBellsXml(),
+    label: 'Carol of the Bells (Complete · 65 mm)',
+    subtitle: '65 mm · D minor · Authentic Piano Arrangement with Ritardando',
+    difficultyScore: 49,
+    url: '/scores/carol-of-the-bells.musicxml',
   },
   {
     id: 'holiday_sugar_plum',
     tier: 'Holiday & Winter Classics',
-    label: 'Tchaikovsky — Sugar Plum Fairy (Full · 64 mm)',
-    subtitle: '64 mm · E minor · A/B Sections, Celesta Cadenza & Coda',
-    difficultyScore: 44,
-    xml: buildFullSugarPlumXml(),
+    label: 'Tchaikovsky — Dance of the Sugar Plum Fairy, Op. 71a (Complete · 53 mm)',
+    subtitle: '53 mm · E minor · Authentic 1892 Piano Transcription',
+    difficultyScore: 63,
+    url: '/scores/tchaikovsky-sugar-plum-fairy.musicxml',
   },
   {
     id: 'holiday_jesu_joy',

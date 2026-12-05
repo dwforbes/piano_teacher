@@ -646,6 +646,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   const isReadyRef = useRef(false);
   const cursorStepsRef = useRef<Array<{ measure: number; beat: number }>>([]);
   const currentStepIdxRef = useRef<number>(-1);
+  const lastScrolledSystemRef = useRef<number | null>(null);
   const noteMarksRef = useRef(noteMarks);
   noteMarksRef.current = noteMarks;
   const phantomNotesRef = useRef(phantomNotes);
@@ -666,6 +667,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     isReadyRef.current = false;
     cursorStepsRef.current = [];
     currentStepIdxRef.current = -1;
+    lastScrolledSystemRef.current = null;
 
     container.innerHTML = '';
 
@@ -682,7 +684,8 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       drawPartNames: true,
       drawFingerings: showScoreFingerings,
       fingeringPosition: 'above',
-      followCursor: !focusLoopOnly,
+      // Use our own container-scoped smooth auto-scroll instead of OSMD's window-level followCursor
+      followCursor: false,
       disableCursor: false,
       drawFromMeasureNumber: focusLoopOnly ? startMeasure : 1,
       drawUpToMeasureNumber: focusLoopOnly ? endMeasure : Number.MAX_SAFE_INTEGER,
@@ -691,7 +694,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
           type: 0,
           color: '#38bdf8',
           alpha: 0.32,
-          follow: !focusLoopOnly,
+          follow: false,
         },
       ],
     });
@@ -780,6 +783,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   ]);
 
   // Synchronize OSMD cursor to the EXACT currently playing position (FLOOR <= target beat)
+  // and smoothly keep the active system vertically framed inside `.sheet-stage` with look-ahead room below.
   useEffect(() => {
     const osmd = osmdRef.current;
     if (!osmd || !isReadyRef.current || !osmd.cursor) return;
@@ -803,23 +807,56 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       }
     }
 
-    if (targetIdx === currentStepIdxRef.current) return;
-
     const cursor = osmd.cursor;
-    if (currentStepIdxRef.current < 0 || targetIdx < currentStepIdxRef.current) {
-      cursor.reset();
-      for (let i = 0; i < targetIdx && !cursor.iterator.EndReached; i++) {
-        cursor.next();
+    if (targetIdx !== currentStepIdxRef.current) {
+      if (currentStepIdxRef.current < 0 || targetIdx < currentStepIdxRef.current) {
+        cursor.reset();
+        for (let i = 0; i < targetIdx && !cursor.iterator.EndReached; i++) {
+          cursor.next();
+        }
+      } else {
+        const delta = targetIdx - currentStepIdxRef.current;
+        for (let i = 0; i < delta && !cursor.iterator.EndReached; i++) {
+          cursor.next();
+        }
       }
-    } else {
-      const delta = targetIdx - currentStepIdxRef.current;
-      for (let i = 0; i < delta && !cursor.iterator.EndReached; i++) {
-        cursor.next();
-      }
+
+      cursor.show();
+      currentStepIdxRef.current = targetIdx;
     }
 
-    cursor.show();
-    currentStepIdxRef.current = targetIdx;
+    // Auto-scroll `.sheet-stage` smoothly so the active system stays in the upper reading zone
+    // (leaving the upcoming system visible below for sight-reading ahead!) without scrolling the page.
+    const container = containerRef.current;
+    const scrollParent = container?.closest('.sheet-stage') as HTMLElement | null;
+    const cursorEl = cursor.cursorElement as HTMLElement | undefined;
+    if (!scrollParent || !cursorEl) return;
+
+    const parentRect = scrollParent.getBoundingClientRect();
+    const cursorRect = cursorEl.getBoundingClientRect();
+    if (cursorRect.height <= 0 || parentRect.height <= 0) return;
+
+    const cursorTopRel = cursorRect.top - parentRect.top;
+    const cursorBottomRel = cursorRect.bottom - parentRect.top;
+    const cursorTopInScroll = scrollParent.scrollTop + cursorTopRel;
+    const systemBucket = Math.round(cursorTopInScroll / 32);
+
+    const idealTopMargin = Math.max(20, Math.min(68, parentRect.height * 0.16));
+    const isClippedTop = cursorTopRel < 14;
+    const isTooLow = cursorBottomRel > parentRect.height * 0.68;
+    const switchedSystem =
+      lastScrolledSystemRef.current !== null && systemBucket !== lastScrolledSystemRef.current;
+
+    if (isClippedTop || isTooLow || (switchedSystem && cursorTopRel > parentRect.height * 0.34)) {
+      const targetTop = Math.max(0, cursorTopInScroll - idealTopMargin);
+      scrollParent.scrollTo({
+        top: targetTop,
+        behavior: 'smooth',
+      });
+      lastScrolledSystemRef.current = systemBucket;
+    } else if (lastScrolledSystemRef.current === null) {
+      lastScrolledSystemRef.current = systemBucket;
+    }
   }, [cursorMeasureNumber, cursorBeatInMeasure, loading]);
 
   // Apply live notehead accuracy colors & phantom misplayed notes without re-engraving OSMD
