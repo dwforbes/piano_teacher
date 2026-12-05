@@ -8,6 +8,7 @@ import {
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
 import { analyzeScoreChords } from '../chordAnalyzer';
+import { analyzeScoreStructure } from '../structureAnalyzer';
 import {
   getDefaultAlesisQx61Bindings,
   isNoteBoundToAction,
@@ -737,5 +738,166 @@ describe('analyzeScoreChords (harmonic sight-reading spans)', () => {
       '2-3:G♯ sus4',
       '3-4:G♯7',
     ]);
+  });
+});
+
+describe('analyzeScoreStructure (duplication, per-hand carryover & transposed motifs)', () => {
+  const makeMeasure = (number: number, startBeat: number): MeasureInfo => ({
+    index: number - 1,
+    number,
+    startBeat,
+    durationBeats: 4,
+    timeSigBeats: 4,
+    timeSigBeatType: 4,
+    tempoBpm: 90,
+    keyFifths: 0,
+  });
+
+  const wrap = (measures: MeasureInfo[], notes: NoteEvent[]): ParsedScore => ({
+    id: 'test-struct',
+    title: 'Test Structure',
+    composer: 'Test',
+    xmlText: '',
+    defaultTempoBpm: 90,
+    tempoEvents: [],
+    keySignature: buildKeySignatureInfo(0),
+    difficulty: analyzeDifficulty({ notes, bpm: 90, keySignature: buildKeySignatureInfo(0) }),
+    measures,
+    notes,
+    voices: [],
+    minMidi: 48,
+    maxMidi: 76,
+  });
+
+  it('detects repeating multi-bar Both-Hands sections and computes accurate repeat savings', () => {
+    const measures = Array.from({ length: 8 }, (_, i) => makeMeasure(i + 1, i * 4));
+    const notes: NoteEvent[] = [];
+    // Bars 1-2 = Theme A, Bars 3-4 = Bridge B, Bars 5-6 = exact Theme A repeat, Bars 7-8 = Coda
+    const addBar = (mNum: number, rhMidis: number[], lhMidis: number[]) => {
+      const mStart = (mNum - 1) * 4;
+      rhMidis.forEach((midi, i) =>
+        notes.push(
+          makeNote({
+            id: `r_${mNum}_${i}`,
+            measureIndex: mNum - 1,
+            measureNumber: mNum,
+            beatInMeasure: i,
+            startBeat: mStart + i,
+            durationBeats: 1,
+            soundingDurationBeats: 1,
+            midi,
+            hand: 'RH',
+            voiceKey: 'p0:v1',
+          }),
+        ),
+      );
+      lhMidis.forEach((midi, i) =>
+        notes.push(
+          makeNote({
+            id: `l_${mNum}_${i}`,
+            measureIndex: mNum - 1,
+            measureNumber: mNum,
+            beatInMeasure: i * 2,
+            startBeat: mStart + i * 2,
+            durationBeats: 2,
+            soundingDurationBeats: 2,
+            midi,
+            hand: 'LH',
+            voiceKey: 'p0:v2',
+          }),
+        ),
+      );
+    };
+
+    addBar(1, [64, 67, 72, 71], [48, 55]);
+    addBar(2, [69, 65, 62, 67], [53, 55]);
+    addBar(3, [60, 62, 64, 65], [48, 50]);
+    addBar(4, [67, 65, 64, 62], [52, 55]);
+    addBar(5, [64, 67, 72, 71], [48, 55]);
+    addBar(6, [69, 65, 62, 67], [53, 55]);
+    addBar(7, [72, 74, 76, 72], [48, 52]);
+    addBar(8, [71, 67, 64, 60], [55, 48]);
+
+    const report = analyzeScoreStructure(wrap(measures, notes));
+    expect(report.totalMeasures).toBe(8);
+    expect(report.uniqueMeasures).toBe(6);
+    expect(report.repeatSavingsPercent).toBe(25);
+    const secA = report.patterns.find((p) => p.scope === 'both');
+    expect(secA).toBeDefined();
+    expect(secA!.kind).toBe('exact');
+    expect(secA!.occurrences.map((o) => `${o.startMeasure}-${o.endMeasure}`)).toEqual([
+      '1-2',
+      '5-6',
+    ]);
+  });
+
+  it('detects per-hand LH ostinato carryover independently while RH changes, plus cross-hand transposed motifs', () => {
+    const measures = Array.from({ length: 6 }, (_, i) => makeMeasure(i + 1, i * 4));
+    const notes: NoteEvent[] = [];
+
+    // LH repeats a 2-bar ostinato 3 times (mm.1-2, mm.3-4, mm.5-6)
+    for (let m = 1; m <= 6; m++) {
+      const mStart = (m - 1) * 4;
+      const pattern = m % 2 === 1 ? [48, 55, 52, 55] : [45, 52, 48, 52];
+      pattern.forEach((midi, i) =>
+        notes.push(
+          makeNote({
+            id: `lh_${m}_${i}`,
+            measureIndex: m - 1,
+            measureNumber: m,
+            beatInMeasure: i,
+            startBeat: mStart + i,
+            durationBeats: 1,
+            soundingDurationBeats: 1,
+            midi,
+            hand: 'LH',
+            voiceKey: 'p0:v2',
+          }),
+        ),
+      );
+    }
+
+    // Distinct 7-note Bach-like subject in RH at m.1 b.0 (C5), transposed +7st at m.3 b.1 (G5),
+    // and inverted/shifted in RH at m.5 b.0 (+5st F5)
+    const subjectIntervals = [0, 2, 4, 5, 2, 4, 0];
+    const addSubject = (tag: string, mNum: number, beatOff: number, rootMidi: number) => {
+      const baseBeat = (mNum - 1) * 4 + beatOff;
+      subjectIntervals.forEach((iv, i) => {
+        const absBeat = baseBeat + i * 0.5;
+        const mIdx = Math.floor(absBeat / 4);
+        notes.push(
+          makeNote({
+            id: `sub_${tag}_${i}`,
+            measureIndex: mIdx,
+            measureNumber: mIdx + 1,
+            beatInMeasure: absBeat - mIdx * 4,
+            startBeat: absBeat,
+            durationBeats: 0.5,
+            soundingDurationBeats: 0.5,
+            midi: rootMidi + iv,
+            hand: 'RH',
+            voiceKey: 'p0:v1',
+          }),
+        );
+      });
+    };
+
+    addSubject('a', 1, 0, 72);
+    addSubject('b', 3, 1, 79); // mid-bar entry + transposed up a 5th!
+    addSubject('c', 5, 0, 77); // transposed up a 4th!
+
+    const report = analyzeScoreStructure(wrap(measures, notes));
+    expect(report.lhSavingsPercent).toBeGreaterThanOrEqual(60);
+
+    const lhPat = report.patterns.find((p) => p.scope === 'LH');
+    expect(lhPat).toBeDefined();
+    expect(lhPat!.occurrences.length).toBeGreaterThanOrEqual(3);
+
+    const motif = report.patterns.find((p) => p.scope === 'motif');
+    expect(motif).toBeDefined();
+    expect(motif!.kind).toBe('transposed');
+    expect(motif!.occurrences.length).toBe(3);
+    expect(motif!.occurrences.map((o) => o.transposeSemitones)).toEqual([0, 7, 5]);
+    expect(motif!.occurrences[1].startBeatInMeasure).toBe(1);
   });
 });

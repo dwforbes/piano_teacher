@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import { ChordSpan } from '../engine/chordAnalyzer';
+import { RecurringPattern } from '../engine/structureAnalyzer';
 import {
   Hand,
   HandFilter,
@@ -82,6 +83,7 @@ interface SheetMusicViewerProps {
   showScoreFingerings: boolean;
   showChordHints: boolean;
   chordSpans: ChordSpan[];
+  highlightedPattern?: RecurringPattern | null;
   handFilter: HandFilter;
   keyFifths: number;
   noteMarks: SheetNoteMark[];
@@ -1167,6 +1169,189 @@ function applyChordHintsOverlay(
   }
 }
 
+/**
+ * Highlights all visible occurrences of the currently hovered or pinned recurring section/motif
+ * directly behind the engraved grand staff with a translucent tint and crisp tag badge.
+ */
+function applyPatternHighlightOverlay(
+  osmd: OpenSheetMusicDisplay,
+  container: HTMLDivElement | null,
+  pattern: RecurringPattern | null | undefined,
+  visibleRange?: { start: number; end: number } | null,
+): void {
+  if (!container) return;
+  container.querySelectorAll('.clavier-pattern-layer').forEach((el) => el.remove());
+  if (!pattern || pattern.occurrences.length === 0) return;
+
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        getVFStave?: () => {
+          getX?: () => number;
+          getWidth?: () => number;
+          getYForLine?: (line: number) => number;
+        };
+        staffEntries?: Array<{
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return;
+
+  // Map each measureNumber -> matching occurrence metadata
+  const occByMeasure = new Map<
+    number,
+    { occIdx: number; isStart: boolean; hand: 'both' | Hand; transpose: number }
+  >();
+  pattern.occurrences.forEach((occ, idx) => {
+    for (let m = occ.startMeasure; m <= occ.endMeasure; m++) {
+      if (!occByMeasure.has(m)) {
+        occByMeasure.set(m, {
+          occIdx: idx,
+          isStart: m === occ.startMeasure,
+          hand: occ.hand,
+          transpose: occ.transposeSemitones,
+        });
+      }
+    }
+  });
+
+  const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
+  const getLayer = (svg: SVGSVGElement): SVGGElement => {
+    let g = layerBySvg.get(svg);
+    if (!g) {
+      g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('class', 'clavier-pattern-layer');
+      g.setAttribute('pointer-events', 'none');
+      // Place behind notes so staff lines and noteheads remain razor sharp
+      svg.insertBefore(g, svg.firstChild);
+      layerBySvg.set(svg, g);
+    }
+    return g;
+  };
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow) || measureRow.length === 0) continue;
+    const firstValid = measureRow.find((m) => m && typeof m.MeasureNumber === 'number');
+    if (!firstValid || typeof firstValid.MeasureNumber !== 'number') continue;
+    const mNum = firstValid.MeasureNumber;
+    if (visibleRange && (mNum < visibleRange.start || mNum > visibleRange.end)) continue;
+
+    const match = occByMeasure.get(mNum);
+    if (!match) continue;
+
+    // Locate target staves (if single-hand pattern & grand staff, tint ONLY that hand's staff!)
+    const totalStaves = measureRow.length;
+    const targetStaves = measureRow.filter((_, idx) => {
+      if (match.hand === 'both' || totalStaves <= 1) return true;
+      const isRh = idx < Math.ceil(totalStaves / 2);
+      return match.hand === 'RH' ? isRh : !isRh;
+    });
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let topY = Infinity;
+    let bottomY = -Infinity;
+    let measureSvg: SVGSVGElement | null = null;
+
+    for (const gm of targetStaves) {
+      const st = gm?.getVFStave?.();
+      if (st) {
+        const sx = st.getX?.();
+        const sw = st.getWidth?.();
+        const y0 = st.getYForLine?.(0);
+        const y4 = st.getYForLine?.(4);
+        if (typeof sx === 'number' && typeof sw === 'number' && sw > 4) {
+          minX = Math.min(minX, sx);
+          maxX = Math.max(maxX, sx + sw);
+        }
+        if (typeof y0 === 'number' && y0 > 0) topY = Math.min(topY, y0);
+        if (typeof y4 === 'number' && y4 > 0) bottomY = Math.max(bottomY, y4);
+      }
+      if (!measureSvg && gm?.staffEntries) {
+        for (const se of gm.staffEntries) {
+          if (!se.graphicalVoiceEntries) continue;
+          for (const gve of se.graphicalVoiceEntries) {
+            const el =
+              gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+            if (el?.ownerSVGElement) {
+              measureSvg = el.ownerSVGElement;
+              break;
+            }
+          }
+          if (measureSvg) break;
+        }
+      }
+    }
+
+    if (!measureSvg || !Number.isFinite(minX) || !Number.isFinite(topY) || maxX <= minX + 4) {
+      continue;
+    }
+
+    const layer = getLayer(measureSvg);
+    const rectY = Math.max(4, topY - 10);
+    const rectH = Math.max(24, bottomY - topY + 20);
+
+    const wash = document.createElementNS(SVG_NS, 'rect');
+    wash.setAttribute('x', minX.toFixed(1));
+    wash.setAttribute('y', rectY.toFixed(1));
+    wash.setAttribute('width', (maxX - minX).toFixed(1));
+    wash.setAttribute('height', rectH.toFixed(1));
+    wash.setAttribute('rx', '4');
+    wash.setAttribute('fill', pattern.color);
+    wash.setAttribute('fill-opacity', match.occIdx === 0 ? '0.14' : '0.10');
+    layer.appendChild(wash);
+
+    const topBar = document.createElementNS(SVG_NS, 'line');
+    topBar.setAttribute('x1', minX.toFixed(1));
+    topBar.setAttribute('x2', maxX.toFixed(1));
+    topBar.setAttribute('y1', rectY.toFixed(1));
+    topBar.setAttribute('y2', rectY.toFixed(1));
+    topBar.setAttribute('stroke', pattern.color);
+    topBar.setAttribute('stroke-width', '2.5');
+    topBar.setAttribute('stroke-opacity', '0.85');
+    layer.appendChild(topBar);
+
+    if (match.isStart) {
+      const badgeText =
+        match.occIdx === 0
+          ? `${pattern.tag} (1st)`
+          : match.transpose !== 0
+            ? `${pattern.tag} (${match.transpose > 0 ? '+' : ''}${match.transpose}st)`
+            : `${pattern.tag} (#${match.occIdx + 1})`;
+      const bw = badgeText.length * 5.6 + 10;
+      const pill = document.createElementNS(SVG_NS, 'rect');
+      pill.setAttribute('x', (minX + 2).toFixed(1));
+      pill.setAttribute('y', Math.max(2, rectY - 13).toFixed(1));
+      pill.setAttribute('width', bw.toFixed(1));
+      pill.setAttribute('height', '13');
+      pill.setAttribute('rx', '4');
+      pill.setAttribute('fill', pattern.color);
+      layer.appendChild(pill);
+
+      const lbl = document.createElementNS(SVG_NS, 'text');
+      lbl.setAttribute('x', (minX + 2 + bw / 2).toFixed(1));
+      lbl.setAttribute('y', (Math.max(2, rectY - 13) + 9.5).toFixed(1));
+      lbl.setAttribute('text-anchor', 'middle');
+      lbl.setAttribute('font-size', '8.5');
+      lbl.setAttribute('font-weight', '700');
+      lbl.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+      lbl.setAttribute('fill', '#0f172a');
+      lbl.textContent = badgeText;
+      layer.appendChild(lbl);
+    }
+  }
+}
+
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   xmlText,
   startMeasure,
@@ -1175,6 +1360,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   showScoreFingerings,
   showChordHints,
   chordSpans,
+  highlightedPattern,
   handFilter,
   keyFifths,
   noteMarks,
@@ -1203,6 +1389,8 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   showChordHintsRef.current = showChordHints;
   const chordSpansRef = useRef(chordSpans);
   chordSpansRef.current = chordSpans;
+  const highlightedPatternRef = useRef(highlightedPattern);
+  highlightedPatternRef.current = highlightedPattern;
   const focusLoopOnlyRef = useRef(focusLoopOnly);
   focusLoopOnlyRef.current = focusLoopOnly;
   const startMeasureRef = useRef(startMeasure);
@@ -1291,6 +1479,14 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
             container,
             chordSpansRef.current,
             showChordHintsRef.current,
+            focusLoopOnlyRef.current
+              ? { start: startMeasureRef.current, end: endMeasureRef.current }
+              : null,
+          );
+          applyPatternHighlightOverlay(
+            osmd,
+            container,
+            highlightedPatternRef.current,
             focusLoopOnlyRef.current
               ? { start: startMeasureRef.current, end: endMeasureRef.current }
               : null,
@@ -1450,6 +1646,18 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       focusLoopOnly ? { start: startMeasure, end: endMeasure } : null,
     );
   }, [chordSpans, showChordHints, focusLoopOnly, startMeasure, endMeasure, loading]);
+
+  // Apply pattern/section highlight wash without re-engraving OSMD
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (!osmd || !isReadyRef.current) return;
+    applyPatternHighlightOverlay(
+      osmd,
+      containerRef.current,
+      highlightedPattern,
+      focusLoopOnly ? { start: startMeasure, end: endMeasure } : null,
+    );
+  }, [highlightedPattern, focusLoopOnly, startMeasure, endMeasure, loading]);
 
   // Apply live notehead accuracy colors & phantom misplayed notes without re-engraving OSMD
   useEffect(() => {

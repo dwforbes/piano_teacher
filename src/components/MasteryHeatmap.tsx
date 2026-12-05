@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { MeasureInfo, ScoreProgress } from '../types/music';
 import { computeMeasureMasteryPercent } from '../engine/progressStore';
+import { MeasureSectionTag, RecurringPattern } from '../engine/structureAnalyzer';
 
 interface MasteryHeatmapProps {
   measures: MeasureInfo[];
@@ -8,6 +9,9 @@ interface MasteryHeatmapProps {
   startMeasure: number;
   endMeasure: number;
   activeMeasureNumber: number | null;
+  highlightedPattern?: RecurringPattern | null;
+  measureTags?: Record<number, MeasureSectionTag>;
+  showSectionGuides?: boolean;
   onSelectMeasure: (measureNumber: number, extendRange: boolean) => void;
 }
 
@@ -25,13 +29,44 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
   startMeasure,
   endMeasure,
   activeMeasureNumber,
+  highlightedPattern,
+  measureTags,
+  showSectionGuides = false,
   onSelectMeasure,
 }) => {
+  // Fast lookup: measureNumber -> occurrence index (0 = 1st, 1+ = repeat) for the active highlighted pattern
+  const highlightMap = useMemo(() => {
+    const map = new Map<number, { color: string; tag: string; occIndex: number; title: string }>();
+    if (!highlightedPattern) return map;
+    highlightedPattern.occurrences.forEach((occ, idx) => {
+      for (let m = occ.startMeasure; m <= occ.endMeasure; m++) {
+        if (!map.has(m)) {
+          map.set(m, {
+            color: highlightedPattern.color,
+            tag: highlightedPattern.tag,
+            occIndex: idx,
+            title: highlightedPattern.title,
+          });
+        }
+      }
+    });
+    return map;
+  }, [highlightedPattern]);
+
   return (
     <div className="heatmap-wrapper">
       <div className="heatmap-header">
         <span className="heatmap-title">
-          Measure Mastery Map <span className="muted">(click to loop · Shift+click to extend range)</span>
+          Measure Mastery Map{' '}
+          <span className="muted">(click to loop · Shift+click to extend range)</span>
+          {highlightedPattern && (
+            <span
+              className="heatmap-pattern-indicator"
+              style={{ borderColor: highlightedPattern.color, color: highlightedPattern.color }}
+            >
+              Highlighting {highlightedPattern.title} ({highlightedPattern.occurrences.length}×)
+            </span>
+          )}
         </span>
         <div className="heatmap-legend">
           <span><i style={{ background: '#1e293b' }} /> Unplayed</span>
@@ -46,10 +81,28 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
           const pct = computeMeasureMasteryPercent(stat);
           const inLoop = m.number >= startMeasure && m.number <= endMeasure;
           const isCurrent = m.number === activeMeasureNumber;
+          const hl = highlightMap.get(m.number);
+          const secTag = showSectionGuides ? measureTags?.[m.number] : undefined;
 
-          const tooltip = stat
+          const baseTip = stat
             ? `m.${m.number} — Mastery ${pct}% | Wait best: ${stat.bestWaitScore}% | Rhythm best: ${stat.bestRhythmScore}% @ ${stat.bestTempoPercent}% tempo (${stat.attempts} tries)`
             : `m.${m.number} — Not practiced yet`;
+          const tooltip = hl
+            ? `${baseTip} | ${hl.title} (${hl.occIndex === 0 ? '1st appearance' : `repeat #${hl.occIndex}`})`
+            : secTag
+              ? `${baseTip} | Section ${secTag.tag}`
+              : baseTip;
+
+          const cellStyle: React.CSSProperties = {
+            backgroundColor: masteryToColor(pct),
+          };
+          if (hl) {
+            cellStyle.boxShadow = `0 0 0 2px ${hl.color}, 0 0 10px ${hl.color}66`;
+            cellStyle.borderColor = hl.color;
+          } else if (secTag) {
+            cellStyle.borderTopColor = secTag.color;
+            cellStyle.borderTopWidth = '2px';
+          }
 
           return (
             <button
@@ -57,8 +110,10 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
               type="button"
               title={tooltip}
               onClick={(e) => onSelectMeasure(m.number, e.shiftKey)}
-              className={`heatmap-cell ${inLoop ? 'in-loop' : ''} ${isCurrent ? 'is-current' : ''}`}
-              style={{ backgroundColor: masteryToColor(pct) }}
+              className={`heatmap-cell ${inLoop ? 'in-loop' : ''} ${isCurrent ? 'is-current' : ''} ${
+                hl ? 'is-pattern-hl' : ''
+              }`}
+              style={cellStyle}
             >
               {m.number}
             </button>

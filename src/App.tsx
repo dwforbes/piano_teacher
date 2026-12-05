@@ -82,6 +82,11 @@ import { TempoMap } from './engine/tempoMap';
 import { analyzeDifficulty } from './engine/difficultyAnalyzer';
 import { analyzeScoreChords } from './engine/chordAnalyzer';
 import {
+  PatternOccurrence,
+  RecurringPattern,
+  analyzeScoreStructure,
+} from './engine/structureAnalyzer';
+import {
   clearScoreProgress,
   loadScoreProgress,
   recordAttemptProgress,
@@ -91,6 +96,7 @@ import { STARTER_SCORES, loadStarterScoreXml } from './scores/starterScores';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
 import { PianoKeyboard } from './components/PianoKeyboard';
 import { MasteryHeatmap } from './components/MasteryHeatmap';
+import { StructureExplorer } from './components/StructureExplorer';
 
 export function App() {
   // Load persisted studio settings once on boot
@@ -160,6 +166,9 @@ export function App() {
   const [showScoreFingerings, setShowScoreFingerings] = useState(initialSettings.showScoreFingerings);
   const [showChordHints, setShowChordHints] = useState(initialSettings.showChordHints);
   const [showDifficultyDetails, setShowDifficultyDetails] = useState(false);
+  const [showStructurePanel, setShowStructurePanel] = useState(false);
+  const [pinnedPatternId, setPinnedPatternId] = useState<string | null>(null);
+  const [hoveredPatternId, setHoveredPatternId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(initialSettings.zoom);
 
   // ---- Hand & Voice isolation ----
@@ -282,6 +291,15 @@ export function App() {
 
   // Analyze high-confidence harmonic chord spans across the piece for arched sight-reading hints
   const chordSpans = useMemo(() => analyzeScoreChords(score), [score]);
+
+  // Analyze repeating sections (Both/RH/LH) and transposed/cross-hand motifs for learning strategy
+  const structureReport = useMemo(() => analyzeScoreStructure(score), [score]);
+
+  const highlightedPattern = useMemo<RecurringPattern | null>(() => {
+    const activeId = hoveredPatternId ?? pinnedPatternId;
+    if (!activeId) return null;
+    return structureReport.patterns.find((p) => p.id === activeId) ?? null;
+  }, [hoveredPatternId, pinnedPatternId, structureReport.patterns]);
 
   // Live practice-adjusted difficulty (reflects your current loop, tempo %, and active hands/voices!)
   const practiceDifficulty = useMemo(
@@ -522,6 +540,8 @@ export function App() {
     setCursorPos({ measure: firstNum, beat: 0 });
     setCurrentSliceIdx(0);
     setInspectedSlice(null);
+    setPinnedPatternId(null);
+    setHoveredPatternId(null);
     setLastSummary(null);
     setStreak(0);
     setRampBanner(null);
@@ -1980,6 +2000,22 @@ export function App() {
     }
   };
 
+  // Structure Explorer occurrence click: loop that occurrence, jump cursor there, and pin sibling highlights
+  const handleSelectStructureOccurrence = useCallback(
+    (pattern: RecurringPattern, occ: PatternOccurrence) => {
+      stopPlayback();
+      setInspectedSlice(null);
+      setStartMeasure(occ.startMeasure);
+      setEndMeasure(occ.endMeasure);
+      setCursorPos({
+        measure: occ.startMeasure,
+        beat: occ.startBeatInMeasure ?? 0,
+      });
+      setPinnedPatternId(pattern.id);
+    },
+    [stopPlayback],
+  );
+
   // Click any note on the rendered sheet music to jump the play marker there & highlight its keys
   const handleSheetSeek = useCallback(
     (measureNumber: number, beatInMeasure: number) => {
@@ -2824,6 +2860,26 @@ export function App() {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            className={`structure-pill ${showStructurePanel ? 'active' : ''}`}
+            onClick={() => setShowStructurePanel((v) => !v)}
+            title="Explore repeating sections, per-hand carryover (RH/LH), and transposed motifs across the whole piece"
+          >
+            <Layers size={13} />
+            <span>
+              Structure
+              {structureReport.repeatSavingsPercent > 0 ? (
+                <>
+                  : <strong>{structureReport.repeatSavingsPercent}% repeats</strong>
+                </>
+              ) : structureReport.patterns.length > 0 ? (
+                <>
+                  : <strong>{structureReport.patterns.length} motifs</strong>
+                </>
+              ) : null}
+            </span>
+          </button>
           {midiActionToast && (
             <span className="midi-toast-pill">
               <Gamepad2 size={12} /> {midiActionToast}
@@ -3000,6 +3056,21 @@ export function App() {
         </section>
       )}
 
+      {/* Optional Expandable Structure & Repetition Explorer */}
+      {showStructurePanel && (
+        <StructureExplorer
+          report={structureReport}
+          activeStartMeasure={startMeasure}
+          activeEndMeasure={endMeasure}
+          pinnedPatternId={pinnedPatternId}
+          hoveredPatternId={hoveredPatternId}
+          onPinPattern={setPinnedPatternId}
+          onHoverPattern={setHoveredPatternId}
+          onSelectOccurrence={handleSelectStructureOccurrence}
+          onClose={() => setShowStructurePanel(false)}
+        />
+      )}
+
       {/* Main Sheet Music Workspace */}
       <main className="sheet-stage">
         <SheetMusicViewer
@@ -3010,6 +3081,7 @@ export function App() {
           showScoreFingerings={showScoreFingerings}
           showChordHints={showChordHints}
           chordSpans={chordSpans}
+          highlightedPattern={highlightedPattern}
           handFilter={handFilter}
           keyFifths={score.keySignature.fifths}
           noteMarks={sheetNoteMarks}
@@ -3135,6 +3207,9 @@ export function App() {
           startMeasure={startMeasure}
           endMeasure={endMeasure}
           activeMeasureNumber={cursorPos.measure}
+          highlightedPattern={highlightedPattern}
+          measureTags={structureReport.measureTags}
+          showSectionGuides={showStructurePanel}
           onSelectMeasure={handleHeatmapSelect}
         />
         <button
