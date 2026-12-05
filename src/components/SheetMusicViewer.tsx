@@ -358,6 +358,12 @@ function applyNoteFeedbackOverlay(
               Clef?: () => { clefType?: number; ClefType?: number } | undefined;
               sourceNote?: {
                 Pitch?: { getHalfTone?: () => number };
+                NoteTie?: {
+                  StartNote?: {
+                    SourceMeasure?: { MeasureNumber?: number };
+                    VoiceEntry?: { Timestamp?: { RealValue?: number } };
+                  };
+                };
               };
             }>;
           }>;
@@ -407,6 +413,8 @@ function applyNoteFeedbackOverlay(
   const staffAnchorMap = new Map<string, MeasureStaffAnchor>(); // `${mNum}:${hand}`
   const beatXMap = new Map<string, number>(); // `${mNum}:${beatKey}` -> SVG X center
   const occupiedSpots: Array<{ mNum: number; hand: Hand; cx: number; cy: number }> = [];
+  // Propagate accuracy coloring from tied start notes to all their tied continuation noteheads
+  const tiedStartStatus = new Map<object, SheetNoteStatus>();
 
   for (const measureRow of measureList) {
     if (!Array.isArray(measureRow)) continue;
@@ -489,10 +497,29 @@ function applyNoteFeedbackOverlay(
               }
 
               // Match accuracy status (with +-1 beatKey tolerance for triplet float rounding)
-              const status =
+              let status =
                 markMap.get(`${mNum}:${beatKey}:${midi}`) ??
                 markMap.get(`${mNum}:${beatKey - 1}:${midi}`) ??
                 markMap.get(`${mNum}:${beatKey + 1}:${midi}`);
+
+              const tieStart = gNote.sourceNote?.NoteTie?.StartNote;
+              if (status && tieStart) {
+                tiedStartStatus.set(tieStart, status);
+              } else if (!status && tieStart && tieStart !== gNote.sourceNote) {
+                // Tied continuation notehead inherits the accuracy color of its tied onset note
+                status = tiedStartStatus.get(tieStart);
+                if (!status) {
+                  const startM = tieStart.SourceMeasure?.MeasureNumber;
+                  const startBeat = tieStart.VoiceEntry?.Timestamp?.RealValue;
+                  if (typeof startM === 'number' && typeof startBeat === 'number') {
+                    const startBeatKey = Math.round(startBeat * 4 * 24);
+                    status =
+                      markMap.get(`${startM}:${startBeatKey}:${midi}`) ??
+                      markMap.get(`${startM}:${startBeatKey - 1}:${midi}`) ??
+                      markMap.get(`${startM}:${startBeatKey + 1}:${midi}`);
+                  }
+                }
+              }
 
               if (status) {
                 colorizeNoteheadGroup(headEl, NOTE_STATUS_COLORS[status], true);

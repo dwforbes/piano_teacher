@@ -429,7 +429,8 @@ export class PianoAudioEngine {
   public playMetronomeClick(
     kind: boolean | 'accent' | 'beat' | 'sub',
     whenSec?: number,
-  ): void {
+    trackInScheduled = true,
+  ): () => void {
     const level: 'accent' | 'beat' | 'sub' =
       typeof kind === 'boolean' ? (kind ? 'accent' : 'beat') : kind;
     const ctx = this.ensureContext();
@@ -467,7 +468,7 @@ export class PianoAudioEngine {
     osc.stop(t + 0.055);
 
     let canceled = false;
-    this.scheduledStops.push(() => {
+    const cancel = () => {
       if (canceled) return;
       canceled = true;
       try {
@@ -479,7 +480,11 @@ export class PianoAudioEngine {
       } catch {
         // already stopped
       }
-    });
+    };
+    if (trackInScheduled) {
+      this.scheduledStops.push(cancel);
+    }
+    return cancel;
   }
 
   /** Warm harmonic piano-like Web Audio synth voice */

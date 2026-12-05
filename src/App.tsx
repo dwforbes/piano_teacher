@@ -1156,6 +1156,64 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [tempoPercent, metronomeOn, metronomeSubdivide, backingOn, expressiveTempo]);
 
+  // Steady reference metronome pulse during Wait Mode (no count-in, never drags the player forward)
+  useEffect(() => {
+    if (!isPlaying || mode !== 'wait' || !metronomeOn) return;
+
+    const ctx = audioEngine.ensureContext();
+    const startM = score.measures.find((m) => m.number === startMeasure) ?? score.measures[0];
+    const beatsPerBar = Math.max(1, startM?.timeSigBeats ?? 4);
+    const beatType = startM?.timeSigBeatType ?? 4;
+    const beatStepSec = (60 / Math.max(20, effectiveBpm)) * (4 / beatType);
+
+    const LOOKAHEAD_SEC = 0.14;
+    let nextBeatSec = ctx.currentTime + 0.04;
+    let beatIdx = 0;
+    const pendingCancels: Array<{ time: number; cancel: () => void }> = [];
+
+    const scheduleAhead = () => {
+      const now = ctx.currentTime;
+      // Prune already-elapsed tick handles so memory stays bounded during long Wait sessions
+      while (pendingCancels.length > 0 && pendingCancels[0].time < now - 0.1) {
+        pendingCancels.shift();
+      }
+      // If the tab slept in the background, snap cleanly forward instead of firing a burst
+      if (nextBeatSec < now - beatStepSec) {
+        nextBeatSec = now + 0.04;
+      }
+
+      while (nextBeatSec < now + LOOKAHEAD_SEC) {
+        const isDownbeat = beatIdx % beatsPerBar === 0;
+        const cancelMain = audioEngine.playMetronomeClick(
+          isDownbeat ? 'accent' : 'beat',
+          nextBeatSec,
+          false,
+        );
+        pendingCancels.push({ time: nextBeatSec, cancel: cancelMain });
+
+        if (metronomeSubdivide) {
+          const subTime = nextBeatSec + beatStepSec / 2;
+          const cancelSub = audioEngine.playMetronomeClick('sub', subTime, false);
+          pendingCancels.push({ time: subTime, cancel: cancelSub });
+        }
+
+        nextBeatSec += beatStepSec;
+        beatIdx++;
+      }
+    };
+
+    scheduleAhead();
+    const timer = window.setInterval(scheduleAhead, 45);
+
+    return () => {
+      window.clearInterval(timer);
+      for (const item of pendingCancels) {
+        item.cancel();
+      }
+      pendingCancels.length = 0;
+    };
+  }, [isPlaying, mode, metronomeOn, metronomeSubdivide, effectiveBpm, score.measures, startMeasure]);
+
   // Stop if loop range, mode, or active voice filters change while playing
   useEffect(() => {
     if (isPlayingRef.current) {
