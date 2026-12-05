@@ -1358,3 +1358,171 @@ code {
   transform: translateY(-1px);
   z-index: 1;
 }
+
+/* ---- Interactive Chord Pill Hover & Breakdown Popover ---- */
+.clavier-chord-pill-btn:hover rect {
+  fill: #eef2ff;
+  stroke: #4f46e5;
+  stroke-width: 1.3;
+}
+
+.chord-info-popover {
+  position: absolute;
+  z-index: 40;
+  width: 248px;
+  background: #0f172a;
+  color: #f1f5f9;
+  border: 1px solid rgba(99, 102, 241, 0.55);
+  border-radius: 10px;
+  padding: 10px 11px;
+  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chord-pop-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chord-pop-symbol {
+  font-size: 14px;
+  color: #f8fafc;
+  margin-right: 6px;
+}
+
+.chord-pop-fullname {
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.chord-pop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chord-pop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(30, 41, 59, 0.85);
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.chord-pop-btn:hover {
+  background: #334155;
+  color: #fff;
+}
+
+.chord-pop-tones {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.chord-tone-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  font-size: 12.5px;
+  color: #e0f2fe;
+}
+
+.chord-tone-chip.is-root {
+  background: rgba(99, 102, 241, 0.28);
+  border-color: rgba(129, 140, 248, 0.75);
+  color: #eef2ff;
+}
+
+.chord-tone-deg {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.chord-pop-bass {
+  font-size: 11px;
+  color: #c4b5fd;
+}
+
+.chord-mini-kb {
+  position: relative;
+  display: flex;
+  height: 44px;
+  width: 100%;
+  border-radius: 5px;
+  overflow: hidden;
+  border: 1px solid #334155;
+  background: #f8fafc;
+}
+
+.mini-key-white {
+  flex: 1 1 0;
+  border-right: 1px solid #cbd5e1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  color: #0f172a;
+  background: #ffffff;
+}
+
+.mini-key-white:last-of-type {
+  border-right: none;
+}
+
+.mini-key-white.is-root {
+  background: #818cf8;
+  color: #ffffff;
+}
+
+.mini-key-white.is-tone {
+  background: #7dd3fc;
+  color: #0c4a6e;
+}
+
+.mini-key-white.is-pedal {
+  background: #c4b5fd;
+  color: #3b0764;
+}
+
+.mini-key-black {
+  position: absolute;
+  top: 0;
+  width: 8.8%;
+  height: 58%;
+  background: #1e293b;
+  border: 1px solid #0f172a;
+  border-top: none;
+  border-radius: 0 0 3px 3px;
+  z-index: 2;
+}
+
+.mini-key-black.is-root {
+  background: #4f46e5;
+  border-color: #a5b4fc;
+}
+
+.mini-key-black.is-tone {
+  background: #0284c7;
+  border-color: #7dd3fc;
+}
+
+.mini-key-black.is-pedal {
+  background: #7c3aed;
+  border-color: #ddd6fe;
+}

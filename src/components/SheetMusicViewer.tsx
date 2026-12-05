@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Volume2, X } from 'lucide-react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
-import { ChordSpan } from '../engine/chordAnalyzer';
+import { ChordBreakdown, ChordSpan, describeChordSpan } from '../engine/chordAnalyzer';
 import { RecurringPattern } from '../engine/structureAnalyzer';
+import { audioEngine } from '../engine/audioEngine';
 import {
   Hand,
   HandFilter,
@@ -866,13 +868,13 @@ function applyChordHintsOverlay(
   const measureList = graphic?.MeasureList;
   if (!Array.isArray(measureList)) return;
 
-  // Group chord spans by measureNumber for O(1) lookup
-  const spansByMeasure = new Map<number, ChordSpan[]>();
-  for (const sp of chordSpans) {
+  // Group chord spans by measureNumber (preserving original index into chordSpans for click lookup)
+  const spansByMeasure = new Map<number, Array<{ sp: ChordSpan; globalIdx: number }>>();
+  chordSpans.forEach((sp, globalIdx) => {
     const arr = spansByMeasure.get(sp.measureNumber);
-    if (arr) arr.push(sp);
-    else spansByMeasure.set(sp.measureNumber, [sp]);
-  }
+    if (arr) arr.push({ sp, globalIdx });
+    else spansByMeasure.set(sp.measureNumber, [{ sp, globalIdx }]);
+  });
 
   const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
   const placedPillsBySvg = new Map<
@@ -1021,7 +1023,7 @@ function applyChordHintsOverlay(
     let prevSpanX2: number | null = null;
 
     for (let sIdx = 0; sIdx < mSpans.length; sIdx++) {
-      const sp = mSpans[sIdx];
+      const { sp, globalIdx } = mSpans[sIdx];
       const inSpan = entryBoxes.filter(
         (b) => b.beat >= sp.startBeatInMeasure - 0.02 && b.beat < sp.endBeatInMeasure - 0.01,
       );
@@ -1141,7 +1143,13 @@ function applyChordHintsOverlay(
       arch.setAttribute('stroke-linejoin', 'round');
       g.appendChild(arch);
 
-      // Clean white pill backdrop centered at the arch apex so the label reads effortlessly
+      // Clean clickable white pill backdrop centered at the arch apex so the label reads effortlessly
+      const pillGroup = document.createElementNS(SVG_NS, 'g');
+      pillGroup.setAttribute('class', 'clavier-chord-pill-btn');
+      pillGroup.setAttribute('data-chord-idx', String(globalIdx));
+      pillGroup.setAttribute('pointer-events', 'all');
+      pillGroup.style.cursor = 'pointer';
+
       const pill = document.createElementNS(SVG_NS, 'rect');
       pill.setAttribute('x', (midX - pillW / 2).toFixed(1));
       pill.setAttribute('y', (apexY - pillH / 2 - 0.5).toFixed(1));
@@ -1149,9 +1157,9 @@ function applyChordHintsOverlay(
       pill.setAttribute('height', pillH.toFixed(1));
       pill.setAttribute('rx', '6');
       pill.setAttribute('fill', 'rgba(255, 255, 255, 0.94)');
-      pill.setAttribute('stroke', 'rgba(79, 70, 229, 0.35)');
+      pill.setAttribute('stroke', 'rgba(79, 70, 229, 0.38)');
       pill.setAttribute('stroke-width', '0.9');
-      g.appendChild(pill);
+      pillGroup.appendChild(pill);
 
       const label = document.createElementNS(SVG_NS, 'text');
       label.setAttribute('x', midX.toFixed(1));
@@ -1162,8 +1170,13 @@ function applyChordHintsOverlay(
       label.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
       label.setAttribute('fill', '#312e81');
       label.textContent = sp.label;
-      g.appendChild(label);
+      pillGroup.appendChild(label);
 
+      const tip = document.createElementNS(SVG_NS, 'title');
+      tip.textContent = `${sp.label} — click to view chord notes`;
+      pillGroup.appendChild(tip);
+
+      g.appendChild(pillGroup);
       layer.appendChild(g);
     }
   }
@@ -1370,6 +1383,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   cursorBeatInMeasure,
   onSeekToPosition,
 }) => {
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const isReadyRef = useRef(false);
@@ -1379,6 +1393,12 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   const lastScrolledSystemRef = useRef<number | null>(null);
   const onSeekRef = useRef(onSeekToPosition);
   onSeekRef.current = onSeekToPosition;
+  const [activeChordPopover, setActiveChordPopover] = useState<{
+    idx: number;
+    breakdown: ChordBreakdown;
+    left: number;
+    top: number;
+  } | null>(null);
   const noteMarksRef = useRef(noteMarks);
   noteMarksRef.current = noteMarks;
   const phantomNotesRef = useRef(phantomNotes);
@@ -1673,14 +1693,71 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     );
   }, [noteMarks, phantomNotes, handFilter, keyFifths, loading]);
 
-  // Click any note or beat on the rendered sheet music to jump the play marker there
+  // Close chord info popover when piece/chord visibility changes or Escape is pressed
+  useEffect(() => {
+    setActiveChordPopover(null);
+  }, [xmlText, showChordHints, focusLoopOnly, startMeasure, endMeasure]);
+
+  useEffect(() => {
+    if (!activeChordPopover) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setActiveChordPopover(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activeChordPopover]);
+
+  const previewChordAudio = (midis: number[]) => {
+    audioEngine.ensureContext();
+    const now = audioEngine.getCurrentTime() + 0.02;
+    midis.forEach((midi, i) => {
+      audioEngine.scheduleNote(midi, now + i * 0.06, 0.95, 0.62);
+    });
+  };
+
+  // Click a chord arch pill to inspect its constituent notes, OR click any note to move the cursor
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const targetEl = e.target as Element | null;
+
+    // 1. Check if the user clicked a chord marker pill (e.g. "C maj", "D min7/C")
+    const chordBtn = targetEl?.closest('.clavier-chord-pill-btn') as Element | null;
+    if (chordBtn) {
+      const idx = Number(chordBtn.getAttribute('data-chord-idx'));
+      const sp = Number.isFinite(idx) ? chordSpans[idx] : undefined;
+      if (sp) {
+        if (activeChordPopover && activeChordPopover.idx === idx) {
+          setActiveChordPopover(null);
+          return;
+        }
+        const shellEl = shellRef.current;
+        const shellRect = shellEl?.getBoundingClientRect();
+        const btnRect = chordBtn.getBoundingClientRect();
+        const popW = 248;
+        const rawLeft = shellRect ? btnRect.left - shellRect.left + btnRect.width / 2 - popW / 2 : 16;
+        const maxLeft = shellRect ? Math.max(8, shellRect.width - popW - 8) : rawLeft;
+        const left = Math.max(8, Math.min(maxLeft, rawLeft));
+        const top = shellRect ? btnRect.bottom - shellRect.top + 8 : 48;
+
+        setActiveChordPopover({
+          idx,
+          breakdown: describeChordSpan(sp, keyFifths),
+          left,
+          top,
+        });
+        return;
+      }
+    }
+
+    // Dismiss any open chord popover when clicking elsewhere on the sheet
+    if (activeChordPopover) {
+      setActiveChordPopover(null);
+    }
+
     const seek = onSeekRef.current;
     if (!seek || !isReadyRef.current) return;
     const targets = clickableTargetsRef.current;
     if (targets.length === 0) return;
 
-    const targetEl = e.target as Element | null;
     const svg = targetEl?.closest('svg') as SVGSVGElement | null;
     if (!svg) return;
 
@@ -1718,8 +1795,18 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     }
   };
 
+  // Compact 1-octave keyboard geometry (7 white keys C..B + 5 black keys) for the chord popover
+  const MINI_WHITE_PCS = [0, 2, 4, 5, 7, 9, 11];
+  const MINI_BLACK_KEYS: Array<{ pc: number; leftPct: number }> = [
+    { pc: 1, leftPct: 10.2 },
+    { pc: 3, leftPct: 24.5 },
+    { pc: 6, leftPct: 53.0 },
+    { pc: 8, leftPct: 67.3 },
+    { pc: 10, leftPct: 81.6 },
+  ];
+
   return (
-    <div className="sheet-viewer-shell">
+    <div ref={shellRef} className="sheet-viewer-shell">
       {loading && (
         <div className="sheet-overlay-msg">Engraving sheet music...</div>
       )}
@@ -1730,8 +1817,110 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
         ref={containerRef}
         className="sheet-canvas clickable-sheet"
         onClick={handleCanvasClick}
-        title="Click any note on the score to move the cursor and preview its piano keys"
+        title="Click any note to move the cursor, or click a chord marker to see its notes"
       />
+      {activeChordPopover && (
+        <div
+          className="chord-info-popover"
+          style={{ left: activeChordPopover.left, top: activeChordPopover.top }}
+          role="dialog"
+          aria-label={`Chord notes for ${activeChordPopover.breakdown.label}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="chord-pop-header">
+            <div>
+              <strong className="chord-pop-symbol">{activeChordPopover.breakdown.label}</strong>
+              <span className="chord-pop-fullname">{activeChordPopover.breakdown.fullName}</span>
+            </div>
+            <div className="chord-pop-actions">
+              <button
+                type="button"
+                className="chord-pop-btn"
+                onClick={() => previewChordAudio(activeChordPopover.breakdown.previewMidis)}
+                title="Hear this chord"
+              >
+                <Volume2 size={13} />
+              </button>
+              <button
+                type="button"
+                className="chord-pop-btn"
+                onClick={() => setActiveChordPopover(null)}
+                title="Close (Esc)"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="chord-pop-tones">
+            {activeChordPopover.breakdown.tones.map((t) => (
+              <span
+                key={`${t.pc}_${t.degree}`}
+                className={`chord-tone-chip ${t.isRoot ? 'is-root' : ''}`}
+              >
+                <strong>{t.name}</strong>
+                <span className="chord-tone-deg">{t.degree}</span>
+              </span>
+            ))}
+          </div>
+
+          {activeChordPopover.breakdown.bassNote && (
+            <div className="chord-pop-bass">
+              {activeChordPopover.breakdown.bassNote.inversionLabel}
+            </div>
+          )}
+
+          <div className="chord-mini-kb" aria-hidden="true">
+            {MINI_WHITE_PCS.map((pc) => {
+              const tone = activeChordPopover.breakdown.tones.find((t) => t.pc === pc);
+              const isPedal =
+                !tone &&
+                activeChordPopover.breakdown.bassNote?.isPedal &&
+                activeChordPopover.breakdown.bassNote.pc === pc;
+              return (
+                <div
+                  key={pc}
+                  className={`mini-key-white ${
+                    tone?.isRoot
+                      ? 'is-root'
+                      : tone
+                        ? 'is-tone'
+                        : isPedal
+                          ? 'is-pedal'
+                          : ''
+                  }`}
+                >
+                  {(tone || isPedal) && (
+                    <span>{tone ? tone.name : activeChordPopover.breakdown.bassNote?.name}</span>
+                  )}
+                </div>
+              );
+            })}
+            {MINI_BLACK_KEYS.map(({ pc, leftPct }) => {
+              const tone = activeChordPopover.breakdown.tones.find((t) => t.pc === pc);
+              const isPedal =
+                !tone &&
+                activeChordPopover.breakdown.bassNote?.isPedal &&
+                activeChordPopover.breakdown.bassNote.pc === pc;
+              return (
+                <div
+                  key={pc}
+                  style={{ left: `${leftPct}%` }}
+                  className={`mini-key-black ${
+                    tone?.isRoot
+                      ? 'is-root'
+                      : tone
+                        ? 'is-tone'
+                        : isPedal
+                          ? 'is-pedal'
+                          : ''
+                  }`}
+                />
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

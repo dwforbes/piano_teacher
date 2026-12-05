@@ -537,6 +537,93 @@ function mergeAdjacentSpans(spans: ChordSpan[]): ChordSpan[] {
   return merged;
 }
 
+export interface ChordToneInfo {
+  pc: number;
+  name: string;
+  degree: string;
+  isRoot: boolean;
+  isBass: boolean;
+}
+
+export interface ChordBreakdown {
+  label: string;
+  fullName: string;
+  tones: ChordToneInfo[];
+  bassNote: { pc: number; name: string; isPedal: boolean; inversionLabel: string } | null;
+  /** Canonical close-position MIDI notes (around C4) for optional audio preview */
+  previewMidis: number[];
+}
+
+const QUALITY_META: Record<
+  ChordQuality,
+  { fullName: string; intervals: readonly number[]; degrees: readonly string[] }
+> = {
+  maj: { fullName: 'major', intervals: [0, 4, 7], degrees: ['Root', '3rd', '5th'] },
+  min: { fullName: 'minor', intervals: [0, 3, 7], degrees: ['Root', '♭3', '5th'] },
+  dom7: { fullName: 'dominant 7th', intervals: [0, 4, 7, 10], degrees: ['Root', '3rd', '5th', '♭7'] },
+  min7: { fullName: 'minor 7th', intervals: [0, 3, 7, 10], degrees: ['Root', '♭3', '5th', '♭7'] },
+  maj7: { fullName: 'major 7th', intervals: [0, 4, 7, 11], degrees: ['Root', '3rd', '5th', '7th'] },
+  dim7: { fullName: 'diminished 7th', intervals: [0, 3, 6, 9], degrees: ['Root', '♭3', '♭5', '𝄫7'] },
+  m7b5: { fullName: 'half-diminished 7th', intervals: [0, 3, 6, 10], degrees: ['Root', '♭3', '♭5', '♭7'] },
+  dim: { fullName: 'diminished', intervals: [0, 3, 6], degrees: ['Root', '♭3', '♭5'] },
+  '7sus4': { fullName: '7th sus4', intervals: [0, 5, 7, 10], degrees: ['Root', '4th', '5th', '♭7'] },
+  sus4: { fullName: 'suspended 4th', intervals: [0, 5, 7], degrees: ['Root', '4th', '5th'] },
+  aug: { fullName: 'augmented', intervals: [0, 4, 8], degrees: ['Root', '3rd', '♯5'] },
+};
+
+/**
+ * Returns the spelled-out constituent notes, interval degrees, inversion/pedal info,
+ * and close-position preview MIDI pitches for any detected ChordSpan.
+ */
+export function describeChordSpan(span: ChordSpan, keyFifths: number): ChordBreakdown {
+  const meta = QUALITY_META[span.quality];
+  const isLeadingDim = span.quality === 'dim' || span.quality === 'dim7';
+  const rootName = spellPitchClass(span.rootPc, keyFifths, isLeadingDim);
+
+  // Pick a clean key-aware spelling for each chord tone
+  const tones: ChordToneInfo[] = meta.intervals.map((iv, idx) => {
+    const pc = (span.rootPc + iv) % 12;
+    const name = idx === 0 ? rootName : spellPitchClass(pc, keyFifths, false);
+    return {
+      pc,
+      name,
+      degree: meta.degrees[idx] ?? '',
+      isRoot: idx === 0,
+      isBass: pc === span.bassPc,
+    };
+  });
+
+  let bassNote: ChordBreakdown['bassNote'] = null;
+  if (span.bassPc !== span.rootPc) {
+    const bassName = spellPitchClass(span.bassPc, keyFifths, false);
+    const toneIdx = tones.findIndex((t) => t.pc === span.bassPc);
+    const isPedal = toneIdx < 0;
+    const invNames = ['', '1st inv.', '2nd inv.', '3rd inv.'];
+    const inversionLabel = isPedal
+      ? `Pedal bass: ${bassName}`
+      : `${invNames[toneIdx] ?? 'Inversion'} (${bassName} in bass)`;
+    bassNote = { pc: span.bassPc, name: bassName, isPedal, inversionLabel };
+  }
+
+  // Build close-position preview MIDI notes around C4 (60) with bass cleanly below if slash chord
+  const rootMidi = 60 + span.rootPc;
+  const upperMidis = meta.intervals.map((iv) => rootMidi + iv);
+  let previewMidis = upperMidis;
+  if (span.bassPc !== span.rootPc) {
+    let bassMidi = 48 + span.bassPc;
+    while (bassMidi >= rootMidi) bassMidi -= 12;
+    previewMidis = [bassMidi, ...upperMidis];
+  }
+
+  return {
+    label: span.label,
+    fullName: `${rootName} ${meta.fullName}`,
+    tones,
+    bassNote,
+    previewMidis,
+  };
+}
+
 /**
  * Analyze a full ParsedScore and return strictly 100%-applicable harmonic chord spans
  * (full-bar -> half-bar -> per-beat) suitable for sight-reading arch annotations.

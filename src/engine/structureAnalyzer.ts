@@ -327,10 +327,13 @@ function findMeasurePatterns(
     }
   }
 
-  // Also detect high-frequency 1-bar ostinatos (repeating >= 3 times with >= 4 notes per bar, e.g. Gymnopédie/Alberti/ostinato bass)
+  // Also detect standalone 1-bar repeats:
+  // - Dense exact 1-bar repeats (>= 8 notes, e.g. Prelude in C arpeggio bars m.1 = m.4) need >= 2 occurrences
+  // - Sparser 1-bar ostinatos (4..7 notes) need >= 3 occurrences to stay high-signal
   const visitedSingle = new Set<number>();
   for (let i = 0; i < N; i++) {
     if (visitedSingle.has(i) || sigs[i].noteCount < 4) continue;
+    const isDenseBar = sigs[i].noteCount >= 8;
     const matches: Array<{ idx: number; sim: number; exact: boolean }> = [
       { idx: i, sim: 1.0, exact: true },
     ];
@@ -340,29 +343,53 @@ function findMeasurePatterns(
         matches.push({ idx: j, sim: sim[i][j], exact: sim[i][j] >= 0.999 });
       }
     }
-    if (matches.length >= 3) {
-      const starts = matches.map((m) => m.idx);
+
+    const exactMatches = matches.filter((m) => m.exact);
+    const chosenMatches =
+      matches.length >= 3
+        ? matches
+        : isDenseBar && exactMatches.length >= 2
+          ? exactMatches
+          : null;
+
+    if (chosenMatches) {
+      const starts = chosenMatches.map((m) => m.idx);
       for (const idx of starts) visitedSingle.add(idx);
-      // Skip 1-bar fragments that mostly belong to an already-discovered multi-bar section
-      const coveredByMulti = starts.filter((st) =>
-        accepted.some(
-          (acc) =>
-            acc.length >= 2 &&
-            acc.startIndices.some((accSt) => st >= accSt && st < accSt + acc.length),
-        ),
-      ).length;
-      if (coveredByMulti / starts.length >= 0.5) continue;
+
+      const uncoveredStarts = starts.filter(
+        (st) =>
+          !accepted.some(
+            (acc) =>
+              acc.length >= 2 &&
+              acc.startIndices.some((accSt) => st >= accSt && st < accSt + acc.length),
+          ),
+      );
+      // Must discover at least one bar not already inside a multi-bar section
+      if (uncoveredStarts.length === 0) continue;
+
+      // Avoid breaking a multi-bar phrase into consecutive 1-bar slices when >50% of occurrences
+      // are already covered — EXCEPT when a dense exact bar links an isolated uncovered bar
+      // (like Prelude in C m.18 matching m.27 & m.31).
+      const coveredRatio = (starts.length - uncoveredStarts.length) / starts.length;
+      const isIsolatedDenseLink =
+        isDenseBar &&
+        chosenMatches.every((m) => m.exact) &&
+        uncoveredStarts.every(
+          (u) => !accepted.some((acc) => acc.length === 1 && acc.startIndices.includes(u - 1)),
+        );
+      if (coveredRatio >= 0.5 && !isIsolatedDenseLink) continue;
 
       if (!isSubsumedByAccepted(starts, 1)) {
         const avgSim =
-          matches.slice(1).reduce((a, b) => a + b.sim, 0) / Math.max(1, matches.length - 1);
+          chosenMatches.slice(1).reduce((a, b) => a + b.sim, 0) /
+          Math.max(1, chosenMatches.length - 1);
         accepted.push({
           scope,
           length: 1,
           avgSim,
-          isExact: matches.every((m) => m.exact),
+          isExact: chosenMatches.every((m) => m.exact),
           startIndices: starts,
-          sims: matches.map((m) => m.sim),
+          sims: chosenMatches.map((m) => m.sim),
         });
         for (let oi = 1; oi < starts.length; oi++) {
           repeatedMeasureIndices.add(starts[oi]);
@@ -807,7 +834,11 @@ export function analyzeScoreStructure(score: ParsedScore): ScoreStructureReport 
       f.startMeasure === f.endMeasure ? `m.${f.startMeasure}` : `mm.${f.startMeasure}–${f.endMeasure}`;
     const totalBars = bestSection.occurrences.length * bestSection.measureSpan;
     const pct = Math.round((totalBars / totalMeasures) * 100);
-    topLeverageHint = `Start with ${bestSection.title} (${spanLabel}) — learning those ${bestSection.measureSpan} bars unlocks ${totalBars} bars (${pct}% of the piece).`;
+    const barPhrase =
+      bestSection.measureSpan === 1
+        ? 'that 1 bar'
+        : `those ${bestSection.measureSpan} bars`;
+    topLeverageHint = `Start with ${bestSection.title} (${spanLabel}) — learning ${barPhrase} unlocks ${totalBars} bars (${pct}% of the piece).`;
   } else if (bestHand && bestHand.carryoverMeasures >= 3) {
     const f = bestHand.occurrences[0];
     const spanLabel =

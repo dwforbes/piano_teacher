@@ -7,7 +7,7 @@ import {
 } from '../musicXmlParser';
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
-import { analyzeScoreChords } from '../chordAnalyzer';
+import { analyzeScoreChords, describeChordSpan } from '../chordAnalyzer';
 import { analyzeScoreStructure } from '../structureAnalyzer';
 import {
   getDefaultAlesisQx61Bindings,
@@ -738,6 +738,11 @@ describe('analyzeScoreChords (harmonic sight-reading spans)', () => {
       '2-3:G♯ sus4',
       '3-4:G♯7',
     ]);
+
+    const cSharpMin = describeChordSpan(spans[1], 4);
+    expect(cSharpMin.fullName).toBe('C♯ minor');
+    expect(cSharpMin.tones.map((t) => t.name)).toEqual(['C♯', 'E', 'G♯']);
+    expect(cSharpMin.bassNote?.inversionLabel).toContain('2nd inv.');
   });
 });
 
