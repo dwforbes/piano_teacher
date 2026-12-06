@@ -106,6 +106,57 @@ function midiToFreq(midi: number, detuneCents = 0): number {
 }
 
 /**
+ * smplr's SFZ loader (`Versilian`) ignores `trigger=release`, `on_locc64`, and `locc64=65`,
+ * causing VCSL harpsichords & pianos to fire percussive key-release jack-clack samples
+ * (some boosted to +17 dB / +51 dB!) and duplicate pedal-down layers simultaneously ON KEY-DOWN.
+ * This predicate identifies those non-attack / duplicate regions so we strip them cleanly.
+ */
+export function isExcludedVcslSample(sampleName: string): boolean {
+  // Exclude all key-release jack/damper noise samples and sustain-pedal thump samples
+  if (/(^|\/)(Releases|Rel|Pedal)(\/|$)/i.test(sampleName)) return true;
+  // Exclude Steinway B's duplicate CC64 pedal-down sustain layer (keep its clean NoSus layer)
+  if (/Grand Piano,\s*Steinway B\/Sus\//i.test(sampleName)) return true;
+  return false;
+}
+
+function stripNonAttackVcslRegions(vcsl: Versilian): void {
+  const internal = vcsl as unknown as {
+    player?: {
+      instrument?: {
+        groups?: Array<{
+          regions?: Array<{ sampleName?: string }>;
+        }>;
+      };
+      buffers?: Record<string, AudioBuffer>;
+    };
+  };
+
+  const groups = internal.player?.instrument?.groups;
+  if (!Array.isArray(groups)) return;
+
+  const removedNames = new Set<string>();
+  for (const grp of groups) {
+    if (!Array.isArray(grp.regions)) continue;
+    grp.regions = grp.regions.filter((r) => {
+      const name = r.sampleName ?? '';
+      if (name && isExcludedVcslSample(name)) {
+        removedNames.add(name);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  // Free decoded AudioBuffers for removed release/pedal samples
+  const buffers = internal.player?.buffers;
+  if (buffers) {
+    for (const name of removedNames) {
+      delete buffers[name];
+    }
+  }
+}
+
+/**
  * Low-latency Web Audio Multi-Instrument Engine:
  * - Zero-latency offline synths (Warm Piano + Plucked Harpsichord)
  * - Cached sampled instruments via smplr (Grand Piano, Harpsichord, Pipe Organ,
@@ -289,6 +340,7 @@ export class PianoAudioEngine {
         storage,
       });
       await vcsl.load;
+      stripNonAttackVcslRegions(vcsl);
       return vcsl;
     }
 

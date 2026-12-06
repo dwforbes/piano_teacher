@@ -21,6 +21,7 @@ import {
   Upload,
   Usb,
   Volume2,
+  VolumeX,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -140,6 +141,10 @@ export function App() {
   const [lastRawMidi, setLastRawMidi] = useState<MidiRawSignal | null>(null);
   const [midiActionToast, setMidiActionToast] = useState<string | null>(null);
   const [instrumentId, setInstrumentId] = useState<SoundInstrumentId>(initialSettings.instrumentId);
+  const [volume, setVolume] = useState<number>(initialSettings.volume);
+  const lastNonZeroVolumeRef = useRef<number>(
+    initialSettings.volume > 0.05 ? initialSettings.volume : 0.75,
+  );
   const [temperamentId, setTemperamentId] = useState<TemperamentId>(initialSettings.temperamentId);
   const [referencePitch, setReferencePitch] = useState<ReferencePitchId>(
     initialSettings.referencePitch,
@@ -639,6 +644,7 @@ export function App() {
   useEffect(() => {
     saveUserSettings({
       instrumentId,
+      volume,
       temperamentId,
       referencePitch,
       mode,
@@ -669,6 +675,7 @@ export function App() {
     });
   }, [
     instrumentId,
+    volume,
     temperamentId,
     referencePitch,
     mode,
@@ -699,7 +706,14 @@ export function App() {
     initialSettings.selectedStarterId,
   ]);
 
-  // Keep audio engine synchronized with the selected historical temperament & concert pitch
+  // Keep audio engine synchronized with the selected volume, temperament & concert pitch
+  useEffect(() => {
+    audioEngine.setVolume(volume);
+    if (volume > 0.02) {
+      lastNonZeroVolumeRef.current = volume;
+    }
+  }, [volume]);
+
   useEffect(() => {
     audioEngine.setTemperament(temperamentId);
     audioEngine.setReferencePitch(referencePitch);
@@ -1773,7 +1787,8 @@ export function App() {
   const executeMidiActionRef = useRef<(action: MidiActionId, value: number) => void>(() => {});
   executeMidiActionRef.current = (action: MidiActionId, value: number) => {
     // Debounce discrete buttons (140ms) to avoid switch bounce
-    const isContinuous = action === 'tempoKnob' || action === 'hintOpacityKnob';
+    const isContinuous =
+      action === 'tempoKnob' || action === 'hintOpacityKnob' || action === 'volumeKnob';
     const now = performance.now();
     if (!isContinuous) {
       const prev = lastMidiActionTimeRef.current[action] ?? 0;
@@ -1846,6 +1861,11 @@ export function App() {
         const op = Math.round((value / 127) * 20) / 20;
         setHintMode('fade');
         setHintOpacity(Math.max(0, Math.min(1, op)));
+        break;
+      }
+      case 'volumeKnob': {
+        const nextVol = Math.round((value / 127) * 100) / 100;
+        setVolume(Math.max(0, Math.min(1, nextVol)));
         break;
       }
     }
@@ -2361,6 +2381,34 @@ export function App() {
               ))}
             </select>
             {loadingInstrument && <span className="loading-dot">Loading...</span>}
+          </div>
+
+          <div
+            className={`volume-pill ${volume === 0 ? 'is-muted' : ''}`}
+            title="Master tab volume (click icon to mute, or bind to a MIDI fader in MIDI Controls → Tab Volume Fader)"
+          >
+            <button
+              type="button"
+              className="volume-mute-btn"
+              onClick={() =>
+                setVolume((v) => (v > 0 ? 0 : lastNonZeroVolumeRef.current || 0.75))
+              }
+              aria-label={volume === 0 ? 'Unmute tab audio' : 'Mute tab audio'}
+              title={volume === 0 ? 'Unmute' : 'Mute'}
+            >
+              {volume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
+            </button>
+            <input
+              type="range"
+              className="volume-slider"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(volume * 100)}
+              aria-label="Master tab volume"
+              onChange={(e) => setVolume(Number(e.target.value) / 100)}
+            />
+            <span className="volume-pct">{Math.round(volume * 100)}%</span>
           </div>
 
           <div

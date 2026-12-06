@@ -10,6 +10,7 @@ import { analyzeDifficulty } from '../difficultyAnalyzer';
 import { analyzeScoreChords, describeChordSpan } from '../chordAnalyzer';
 import { analyzeScoreStructure } from '../structureAnalyzer';
 import { TEMPERAMENT_OPTIONS, getMidiDetuneCents } from '../temperament';
+import { isExcludedVcslSample } from '../audioEngine';
 import {
   getDefaultAlesisQx61Bindings,
   isNoteBoundToAction,
@@ -954,5 +955,28 @@ describe('historical temperaments & Baroque concert pitch', () => {
     expect(intervalCents(60, 64, 'bach_lehman')).toBeCloseTo(392.18, 2);
     expect(intervalCents(64, 71, 'bach_lehman')).toBeCloseTo(PURE_P5, 2);
     expect(intervalCents(59, 66, 'bach_lehman')).toBeCloseTo(PURE_P5, 2);
+  });
+
+  it('filters out VCSL trigger=release jack-clack, pedal noise, and duplicate Steinway Sus regions while keeping all sustain samples', () => {
+    // Must exclude release-trigger & pedal noise samples
+    expect(isExcludedVcslSample('Harpsichord, French/Releases/Harpsi2_Rel_D0_rr1_Main.wav')).toBe(true);
+    expect(isExcludedVcslSample('Harpsichord, Flemish/Releases/Low/HarpsiRH_LowRel_Far_C2_rr1.wav')).toBe(true);
+    expect(isExcludedVcslSample('Harpsichord, Flemish/Releases/High/HarpsiRH_HighRel_Far_C4_rr1.wav')).toBe(true);
+    expect(isExcludedVcslSample('Harpsichord, Italian/Releases/stop1/Harpsichord_stop1-rel_F#0_1.wav')).toBe(true);
+    expect(isExcludedVcslSample('Harpsichord, English/Releases/Lute/ZuckermannKitHarpsi_Lute_Rel_C4_rr1.wav')).toBe(true);
+    expect(isExcludedVcslSample('Upright Piano, Yamaha/Releases/Upright1_Rel_G3_vl1_rr1.wav')).toBe(true);
+    expect(isExcludedVcslSample('Upright Piano, Knight/Pedal/On/Player_PedOn_000.wav')).toBe(true);
+    expect(isExcludedVcslSample('Grand Piano, Steinway B/Rel/JHPiano_NoSusRel_Close_D2_vl2_rr1.wav')).toBe(true);
+    expect(isExcludedVcslSample('Grand Piano, Steinway B/Sus/JHPiano_Sus_Close_A#0_vl2_rr1.wav')).toBe(true);
+
+    // Must KEEP all genuine attack/sustain regions
+    expect(isExcludedVcslSample('Harpsichord, French/Sustains/Harpsi2_Normal_C3_rr1_Main.wav')).toBe(false);
+    expect(isExcludedVcslSample('Harpsichord, Flemish/Sustains/Low/HarpsiRH_Low_Far_C3_rr1.wav')).toBe(false);
+    expect(isExcludedVcslSample('Harpsichord, Flemish/Sustains/High/HarpsiRH_High_Far_C#4_rr1.wav')).toBe(false);
+    expect(isExcludedVcslSample('Harpsichord, Italian/Sustains/stop1/Harpsichord_stop1_B2_1.wav')).toBe(false);
+    expect(isExcludedVcslSample('Harpsichord, English/Sustains/Lute/ZuckermannKitHarpsi_Lute_Sus_C3_rr1.wav')).toBe(false);
+    expect(isExcludedVcslSample('Grand Piano, Steinway B/NoSus/JHPiano_NoSus_Close_A#0_vl2_rr1.wav')).toBe(false);
+    expect(isExcludedVcslSample('Grand Piano, Kawai/Sustains/GPiano_sus_C4_v2_rr1_Player.wav')).toBe(false);
+    expect(isExcludedVcslSample('Renaissance Organ/Full/RenOrgan_Full_Room_C3_rr1.wav')).toBe(false);
   });
 });

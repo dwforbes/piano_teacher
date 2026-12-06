@@ -4,6 +4,7 @@ import { ReferencePitchId, TEMPERAMENT_OPTIONS, TemperamentId } from './temperam
 
 export interface UserSettings {
   instrumentId: SoundInstrumentId;
+  volume: number;
   temperamentId: TemperamentId;
   referencePitch: ReferencePitchId;
   mode: PracticeMode;
@@ -35,6 +36,7 @@ export interface UserSettings {
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   instrumentId: 'synth_piano',
+  volume: 0.75,
   temperamentId: 'equal',
   referencePitch: '440',
   mode: 'wait',
@@ -86,6 +88,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.instrumentId === 'string' && VALID_INSTRUMENTS.has(parsed.instrumentId)
           ? (parsed.instrumentId as SoundInstrumentId)
           : DEFAULT_USER_SETTINGS.instrumentId,
+      volume:
+        typeof parsed.volume === 'number' && parsed.volume >= 0 && parsed.volume <= 1
+          ? parsed.volume
+          : DEFAULT_USER_SETTINGS.volume,
       temperamentId:
         typeof parsed.temperamentId === 'string' && VALID_TEMPERAMENTS.has(parsed.temperamentId)
           ? (parsed.temperamentId as TemperamentId)

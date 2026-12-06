@@ -145,6 +145,54 @@ body,
   color: #e2e8f0;
 }
 
+.volume-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px 3px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  background: rgba(15, 23, 42, 0.55);
+  color: #cbd5e1;
+}
+
+.volume-pill.is-muted {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+
+.volume-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  padding: 1px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.volume-mute-btn:hover {
+  color: #f8fafc;
+}
+
+.volume-slider {
+  width: 62px;
+  height: 4px;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.volume-pct {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  min-width: 28px;
+  text-align: right;
+  color: #94a3b8;
+}
+
 .tuning-pill {
   display: inline-flex;
   align-items: center;

@@ -13,7 +13,8 @@ export type MidiActionId =
   | 'tempoDown'
   | 'tempoUp'
   | 'tempoKnob'
-  | 'hintOpacityKnob';
+  | 'hintOpacityKnob'
+  | 'volumeKnob';
 
 export interface MidiBindingSpec {
   kind: 'cc' | 'mmc' | 'note';
@@ -51,6 +52,12 @@ export const MIDI_ACTION_DEFS: MidiActionDefinition[] = [
     id: 'hintOpacityKnob',
     label: 'Hint Opacity Fader',
     description: 'Continuous CC knob/fader (fades key hints 0–100%)',
+    continuous: true,
+  },
+  {
+    id: 'volumeKnob',
+    label: 'Tab Volume Fader',
+    description: 'Continuous CC slider/knob (0%–100% master tab volume)',
     continuous: true,
   },
 ];
@@ -96,6 +103,7 @@ export function getDefaultAlesisQx61Bindings(): MidiBindingsMap {
     tempoUp: [],
     tempoKnob: [],
     hintOpacityKnob: [],
+    volumeKnob: [],
   };
 }
 
