@@ -1217,6 +1217,275 @@ function cleanOverlappingDirections(doc: Document): void {
   }
 }
 
+export interface VoiceStemSlot {
+  id: number;
+  voice: string;
+  startBeat: number;
+  endBeat: number;
+  avgMidi: number;
+  hasExplicitStem: boolean;
+  isBeamable: boolean;
+}
+
+/**
+ * Computes collision-free stem directions ('up' | 'down') for polyphonic notes sharing a staff
+ * when explicit `<stem>` tags are missing in MusicXML.
+ * Higher-pitched overlapping voices always stem UP and lower-pitched overlapping voices always
+ * stem DOWN — fixing inverted stems in MIDI-converted fugues/counterpoint where voice 1 & 2 cross.
+ */
+export function resolveMultiVoiceStemDirections(
+  slots: VoiceStemSlot[],
+): Map<number, 'up' | 'down'> {
+  const result = new Map<number, 'up' | 'down'>();
+  const distinctVoices = new Set(slots.map((s) => s.voice));
+  if (distinctVoices.size < 2) return result;
+
+  // Group slots per voice into beat-coherent stem groups so auto-beamed 8ths/16ths share one direction
+  const byVoice = new Map<string, VoiceStemSlot[]>();
+  for (const s of slots) {
+    const arr = byVoice.get(s.voice);
+    if (arr) arr.push(s);
+    else byVoice.set(s.voice, [s]);
+  }
+
+  interface StemGroup {
+    voice: string;
+    startBeat: number;
+    endBeat: number;
+    avgMidi: number;
+    slots: VoiceStemSlot[];
+  }
+  const groups: StemGroup[] = [];
+
+  for (const [voice, vSlots] of byVoice) {
+    vSlots.sort((a, b) => a.startBeat - b.startBeat);
+    let cur: VoiceStemSlot[] = [];
+
+    const flush = () => {
+      if (cur.length === 0) return;
+      const startBeat = cur[0].startBeat;
+      const endBeat = Math.max(...cur.map((x) => x.endBeat));
+      const avgMidi = cur.reduce((acc, x) => acc + x.avgMidi, 0) / cur.length;
+      groups.push({ voice, startBeat, endBeat, avgMidi, slots: cur });
+      cur = [];
+    };
+
+    for (const sl of vSlots) {
+      if (!sl.isBeamable) {
+        flush();
+        groups.push({
+          voice,
+          startBeat: sl.startBeat,
+          endBeat: sl.endBeat,
+          avgMidi: sl.avgMidi,
+          slots: [sl],
+        });
+        continue;
+      }
+
+      if (cur.length > 0) {
+        const prev = cur[cur.length - 1];
+        const sameBeat = Math.floor(prev.startBeat + 1e-4) === Math.floor(sl.startBeat + 1e-4);
+        const contiguous = sl.startBeat - prev.endBeat < 0.05;
+        const hugeRegisterJump = Math.abs(sl.avgMidi - prev.avgMidi) >= 10;
+        if (!sameBeat || !contiguous || hugeRegisterJump) {
+          flush();
+        }
+      }
+      cur.push(sl);
+    }
+    flush();
+  }
+
+  const EPS = 1e-4;
+  for (const grp of groups) {
+    if (grp.slots.every((s) => s.hasExplicitStem)) continue;
+
+    // Gather overlapping slots from OTHER voices on the same staff
+    let weightedMidiSum = 0;
+    let totalOverlap = 0;
+    const otherVoices = new Set<string>();
+    for (const other of slots) {
+      if (other.voice === grp.voice) continue;
+      if (other.startBeat < grp.endBeat - EPS && other.endBeat > grp.startBeat + EPS) {
+        const ov = Math.min(other.endBeat, grp.endBeat) - Math.max(other.startBeat, grp.startBeat);
+        if (ov > EPS) {
+          weightedMidiSum += other.avgMidi * ov;
+          totalOverlap += ov;
+          otherVoices.add(other.voice);
+        }
+      }
+    }
+
+    if (totalOverlap <= EPS) continue;
+
+    const otherAvgMidi = weightedMidiSum / totalOverlap;
+    let dir: 'up' | 'down';
+    if (grp.avgMidi > otherAvgMidi + 0.05) {
+      dir = 'up';
+    } else if (grp.avgMidi < otherAvgMidi - 0.05) {
+      dir = 'down';
+    } else {
+      // Exact unison tie-breaker: lower numeric voice index stems UP
+      const myNum = parseInt(grp.voice, 10) || 1;
+      const minOtherNum = Math.min(...Array.from(otherVoices).map((v) => parseInt(v, 10) || 99));
+      dir = myNum <= minOtherNum ? 'up' : 'down';
+    }
+
+    for (const sl of grp.slots) {
+      if (!sl.hasExplicitStem) {
+        result.set(sl.id, dir);
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Injects pitch-aware `<stem>up</stem>` / `<stem>down</stem>` tags on multi-voice staves
+ * whose MusicXML lacks `<stem>` tags, preventing opposite-voice stem collisions.
+ */
+function normalizeMultiVoiceStems(doc: Document): void {
+  const BEAMABLE_TYPES = new Set(['eighth', '16th', '32nd', '64th', '128th']);
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part'));
+
+  for (const part of parts) {
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    let divisions = 1;
+
+    for (const mEl of measures) {
+      let cursorDivs = 0;
+      let lastNonChordStartDivs = 0;
+
+      // Collect vertical chord/note entries grouped by staff
+      interface XmlNoteSlot {
+        id: number;
+        voice: string;
+        startBeat: number;
+        endBeat: number;
+        midis: number[];
+        elements: Element[];
+        hasExplicitStem: boolean;
+        isBeamable: boolean;
+        isWhole: boolean;
+      }
+
+      const byStaff = new Map<string, XmlNoteSlot[]>();
+      const lastSlotByStaffVoice = new Map<string, XmlNoteSlot>();
+      let nextId = 1;
+
+      for (const child of Array.from(mEl.children)) {
+        if (child.tagName === 'attributes') {
+          const divText = getDirectChildText(child, 'divisions');
+          if (divText) {
+            const d = parseFloat(divText);
+            if (Number.isFinite(d) && d > 0) divisions = d;
+          }
+        } else if (child.tagName === 'backup') {
+          const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          cursorDivs = Math.max(0, cursorDivs - dur);
+          lastNonChordStartDivs = cursorDivs;
+        } else if (child.tagName === 'forward') {
+          const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          cursorDivs += dur;
+          lastNonChordStartDivs = cursorDivs;
+        } else if (child.tagName === 'note') {
+          if (getDirectChild(child, 'grace')) continue;
+          const isChord = Boolean(getDirectChild(child, 'chord'));
+          const isRest = Boolean(getDirectChild(child, 'rest'));
+          const durDivs = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          const startDivs = isChord ? lastNonChordStartDivs : cursorDivs;
+          if (!isChord) {
+            lastNonChordStartDivs = cursorDivs;
+            cursorDivs += durDivs;
+          }
+          if (isRest) continue;
+
+          const pitchEl = getDirectChild(child, 'pitch');
+          if (!pitchEl) continue;
+
+          const step = getDirectChildText(pitchEl, 'step') ?? 'C';
+          const alter = parseInt(getDirectChildText(pitchEl, 'alter') ?? '0', 10) || 0;
+          const octave = parseInt(getDirectChildText(pitchEl, 'octave') ?? '4', 10);
+          const midi = pitchToMidi(step, alter, octave);
+
+          const staff = getDirectChildText(child, 'staff') ?? '1';
+          const voice = getDirectChildText(child, 'voice') ?? '1';
+          const noteType = (getDirectChildText(child, 'type') ?? '').trim().toLowerCase();
+          const hasExplicitStem = Boolean(getDirectChild(child, 'stem'));
+          const startBeat = startDivs / divisions;
+          const durBeats = Math.max(0.0625, durDivs / divisions);
+          const isWhole = noteType === 'whole' || noteType === 'breve';
+          const isBeamable = BEAMABLE_TYPES.has(noteType) || (!noteType && durBeats < 0.95);
+
+          const svKey = `${staff}:${voice}`;
+          if (isChord) {
+            const prevSlot = lastSlotByStaffVoice.get(svKey);
+            if (prevSlot) {
+              prevSlot.midis.push(midi);
+              prevSlot.elements.push(child);
+              if (hasExplicitStem) prevSlot.hasExplicitStem = true;
+              continue;
+            }
+          }
+
+          const slot: XmlNoteSlot = {
+            id: nextId++,
+            voice,
+            startBeat,
+            endBeat: startBeat + durBeats,
+            midis: [midi],
+            elements: [child],
+            hasExplicitStem,
+            isBeamable,
+            isWhole,
+          };
+          const arr = byStaff.get(staff);
+          if (arr) arr.push(slot);
+          else byStaff.set(staff, [slot]);
+          lastSlotByStaffVoice.set(svKey, slot);
+        }
+      }
+
+      for (const staffSlots of byStaff.values()) {
+        const solverInput: VoiceStemSlot[] = staffSlots.map((s) => ({
+          id: s.id,
+          voice: s.voice,
+          startBeat: s.startBeat,
+          endBeat: s.endBeat,
+          avgMidi: s.midis.reduce((a, b) => a + b, 0) / s.midis.length,
+          hasExplicitStem: s.hasExplicitStem,
+          isBeamable: s.isBeamable,
+        }));
+
+        const stemMap = resolveMultiVoiceStemDirections(solverInput);
+        if (stemMap.size === 0) continue;
+
+        for (const s of staffSlots) {
+          if (s.isWhole || s.hasExplicitStem) continue;
+          const dir = stemMap.get(s.id);
+          if (!dir) continue;
+
+          for (const noteEl of s.elements) {
+            if (getDirectChild(noteEl, 'stem')) continue;
+            const stemEl = doc.createElement('stem');
+            stemEl.textContent = dir;
+            // Insert before <staff>, <beam>, or <notations> per MusicXML schema order
+            const anchor =
+              getDirectChild(noteEl, 'staff') ??
+              getDirectChild(noteEl, 'beam') ??
+              getDirectChild(noteEl, 'notations') ??
+              null;
+            if (anchor) noteEl.insertBefore(stemEl, anchor);
+            else noteEl.appendChild(stemEl);
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
  * Produces a display-ready MusicXML string with fingerings injected (or stripped)
  * on every pitched, non-tied-continuation note, placed cleanly above each staff
@@ -1338,6 +1607,9 @@ export function buildSheetXmlWithFingerings(
 
   // Merge co-located tempo words + metronome markings and separate stacked expression/dynamics
   cleanOverlappingDirections(doc);
+
+  // Assign pitch-aware stem directions on multi-voice staves lacking explicit <stem> tags
+  normalizeMultiVoiceStems(doc);
 
   return new XMLSerializer().serializeToString(doc);
 }

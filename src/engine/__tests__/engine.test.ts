@@ -4,6 +4,7 @@ import {
   getSustainedNotesAtBeat,
   midiToPitchName,
   pitchToMidi,
+  resolveMultiVoiceStemDirections,
 } from '../musicXmlParser';
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
@@ -978,5 +979,29 @@ describe('historical temperaments & Baroque concert pitch', () => {
     expect(isExcludedVcslSample('Grand Piano, Steinway B/NoSus/JHPiano_NoSus_Close_A#0_vl2_rr1.wav')).toBe(false);
     expect(isExcludedVcslSample('Grand Piano, Kawai/Sustains/GPiano_sus_C4_v2_rr1_Player.wav')).toBe(false);
     expect(isExcludedVcslSample('Renaissance Organ/Full/RenOrgan_Full_Room_C3_rr1.wav')).toBe(false);
+  });
+
+  it('assigns non-colliding stems on multi-voice staves even when voice 2 crosses above voice 1 (BWV 847 Fugue m.5)', () => {
+    // Reproduces Fugue No. 2 in C minor m.5 beat 0-1:
+    // voice 1 has lower G4 quarter (midi 67), voice 2 has higher B4 eighth + E5/D5 16ths (midi 70, 75, 74)
+    const stems = resolveMultiVoiceStemDirections([
+      { id: 1, voice: '1', startBeat: 0, endBeat: 1, avgMidi: 67, hasExplicitStem: false, isBeamable: false },
+      { id: 2, voice: '2', startBeat: 0, endBeat: 0.5, avgMidi: 70, hasExplicitStem: false, isBeamable: true },
+      { id: 3, voice: '2', startBeat: 0.5, endBeat: 0.75, avgMidi: 75, hasExplicitStem: false, isBeamable: true },
+      { id: 4, voice: '2', startBeat: 0.75, endBeat: 1.0, avgMidi: 74, hasExplicitStem: false, isBeamable: true },
+      // Beat 1-2: voices cross back! voice 1 is higher (E5=75) and voice 2 is lower (C4=60, D4=62)
+      { id: 5, voice: '1', startBeat: 1, endBeat: 1.5, avgMidi: 75, hasExplicitStem: false, isBeamable: true },
+      { id: 6, voice: '2', startBeat: 1.25, endBeat: 1.5, avgMidi: 60, hasExplicitStem: false, isBeamable: true },
+    ]);
+
+    // Beat 0-1: higher voice 2 stems UP, lower voice 1 stems DOWN (zero stem collision!)
+    expect(stems.get(1)).toBe('down');
+    expect(stems.get(2)).toBe('up');
+    expect(stems.get(3)).toBe('up');
+    expect(stems.get(4)).toBe('up');
+
+    // Beat 1-2: higher voice 1 stems UP, lower voice 2 stems DOWN
+    expect(stems.get(5)).toBe('up');
+    expect(stems.get(6)).toBe('down');
   });
 });

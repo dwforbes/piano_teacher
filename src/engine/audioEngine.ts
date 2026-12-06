@@ -84,6 +84,7 @@ const FIXED_DYNAMICS_INSTRUMENTS = new Set<SoundInstrumentId>([
   'harpsichord',
   'renaissance_organ',
   'church_organ',
+  'reed_organ',
 ]);
 
 interface ActiveVoice {
@@ -348,10 +349,12 @@ export class PianoAudioEngine {
       honkytonk_piano: { instrument: 'honkytonk_piano', loop: false },
       harpsichord: { instrument: 'harpsichord', loop: false },
       church_organ: { instrument: 'church_organ', loop: true },
-      reed_organ: { instrument: 'reed_organ', loop: true },
+      // MusyngKite's reed_organ-loop.json has broken ~38ms micro-loops that buzz horribly after OGG encoding;
+      // the full OGG samples are already ~3-4s long and play cleanly without loop metadata.
+      reed_organ: { instrument: 'reed_organ', loop: false },
       clavinet: { instrument: 'clavinet', loop: false },
       celesta: { instrument: 'celesta', loop: false },
-      strings: { instrument: 'string_ensemble_1', loop: true },
+      strings: { instrument: 'string_ensemble_1', loop: false },
     };
 
     const spec = soundfontMap[id];
