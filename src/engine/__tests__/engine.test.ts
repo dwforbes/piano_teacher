@@ -10,9 +10,17 @@ import {
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
 import { analyzeScoreChords, describeChordSpan } from '../chordAnalyzer';
+import {
+  buildSystemRollBars,
+  computeConstantPieceRollLayout,
+  computePitchRange,
+  computeTargetPianoRollHeightSvg,
+  interpolateBeatToX,
+  MeasureRollGeometry,
+} from '../pianoRollLayout';
 import { analyzeScoreStructure } from '../structureAnalyzer';
 import { TEMPERAMENT_OPTIONS, getMidiDetuneCents } from '../temperament';
-import { isExcludedVcslSample } from '../audioEngine';
+import { bakeSeamlessLoopChannelData, isExcludedVcslSample } from '../audioEngine';
 import {
   getDefaultAlesisQx61Bindings,
   isNoteBoundToAction,
@@ -982,6 +990,44 @@ describe('historical temperaments & Baroque concert pitch', () => {
     expect(isExcludedVcslSample('Renaissance Organ/Full/RenOrgan_Full_Room_C3_rr1.wav')).toBe(false);
   });
 
+  it('bakes phase-aligned zero-click crossfade loops for Church & Reed Organ buffers', () => {
+    const sr = 44100;
+    const durSec = 2.6;
+    const len = Math.round(sr * durSec);
+    const ch = new Float32Array(len);
+    const freq = 261.63; // C4 organ pipe with harmonics (1st, 2nd, 3rd, 4th)
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      // 80ms pipe speech attack, steady sustain, 300ms tail fade-out
+      const env =
+        t < 0.08 ? t / 0.08 : t > durSec - 0.3 ? Math.max(0, (durSec - t) / 0.3) : 1.0;
+      const w = 2 * Math.PI * freq * t;
+      ch[i] =
+        env *
+        (0.55 * Math.sin(w) +
+          0.25 * Math.sin(2 * w + 0.4) +
+          0.12 * Math.sin(3 * w + 1.1) +
+          0.08 * Math.sin(4 * w + 0.2));
+    }
+
+    const res = bakeSeamlessLoopChannelData([ch], sr);
+    expect(res).not.toBeNull();
+    expect(res!.loopStart).toBeGreaterThanOrEqual(0.3);
+    expect(res!.loopEnd - res!.loopStart).toBeGreaterThanOrEqual(0.4);
+
+    const startIdx = Math.round(res!.loopStart * sr);
+    const endIdx = Math.round(res!.loopEnd * sr);
+    // Natural adjacent sample delta at loopStart vs wrapped seam delta from endIdx-1 -> startIdx
+    const naturalDelta = Math.abs(ch[startIdx] - ch[startIdx - 1]);
+    const wrapDelta = Math.abs(ch[startIdx] - ch[endIdx - 1]);
+    expect(wrapDelta).toBeLessThan(Math.max(0.02, naturalDelta * 1.5));
+
+    // Short percussive buffers (< 0.85s) must not be looped
+    const shortBuf = new Float32Array(Math.round(sr * 0.4));
+    shortBuf.fill(0.5);
+    expect(bakeSeamlessLoopChannelData([shortBuf], sr)).toBeNull();
+  });
+
   it('assigns non-colliding stems on multi-voice staves even when voice 2 crosses above voice 1 (BWV 847 Fugue m.5)', () => {
     // Reproduces Fugue No. 2 in C minor m.5 beat 0-1:
     // voice 1 has lower G4 quarter (midi 67), voice 2 has higher B4 eighth + E5/D5 16ths (midi 70, 75, 74)
@@ -1050,5 +1096,248 @@ describe('historical temperaments & Baroque concert pitch', () => {
     );
     expect(dotted.get(20)).toEqual([{ number: 1, value: 'begin' }]);
     expect(dotted.get(21)).toEqual([{ number: 1, value: 'end' }, { number: 2, value: 'backward hook' }]);
+  });
+});
+
+describe('pianoRollLayout (horizontal notehead correlation & system clipping)', () => {
+  it('interpolates beats piecewise-linearly across non-linear engraved notehead spacing', () => {
+    // Beat 0..1 is sparse (100 -> 140), beats 1..2 have dense 16ths (140 -> 260)
+    const anchors = [
+      { beat: 0, x: 100 },
+      { beat: 1, x: 140 },
+      { beat: 1.5, x: 200 },
+      { beat: 2, x: 260 },
+    ];
+    expect(interpolateBeatToX(0, 4, anchors, 95, 340)).toBeCloseTo(100, 3);
+    expect(interpolateBeatToX(0.5, 4, anchors, 95, 340)).toBeCloseTo(120, 3);
+    expect(interpolateBeatToX(1.25, 4, anchors, 95, 340)).toBeCloseTo(170, 3);
+    expect(interpolateBeatToX(3, 4, anchors, 95, 340)).toBeCloseTo(300, 3);
+    expect(interpolateBeatToX(4, 4, anchors, 95, 340)).toBeCloseTo(340, 3);
+  });
+
+  it('spans whole notes across the entire measure, bridges same-system ties, and clips cross-system ties', () => {
+    const sysMeasures: MeasureRollGeometry[] = [
+      {
+        measureNumber: 1,
+        startBeat: 0,
+        durationBeats: 4,
+        barStartX: 40,
+        noteStartX: 100,
+        barEndX: 300,
+        anchors: [
+          { beat: 0, x: 110 },
+          { beat: 2, x: 210 },
+        ],
+      },
+      {
+        measureNumber: 2,
+        startBeat: 4,
+        durationBeats: 4,
+        barStartX: 300,
+        noteStartX: 318,
+        barEndX: 520,
+        anchors: [
+          { beat: 0, x: 325 },
+          { beat: 2, x: 425 },
+        ],
+      },
+    ];
+
+    const notes: NoteEvent[] = [
+      // Whole note in m.1: should span from beat 0 notehead right up to m.1 barline (300)
+      makeNote({
+        id: 'whole_m1',
+        measureIndex: 0,
+        measureNumber: 1,
+        beatInMeasure: 0,
+        startBeat: 0,
+        durationBeats: 4,
+        soundingDurationBeats: 4,
+        midi: 48,
+        pitchName: 'C3',
+        hand: 'LH',
+      }),
+      // Tied note starting at m.1 beat 2 and ringing 4 beats into m.2 beat 2 (same system!)
+      makeNote({
+        id: 'tied_across_bar',
+        measureIndex: 0,
+        measureNumber: 1,
+        beatInMeasure: 2,
+        startBeat: 2,
+        durationBeats: 2,
+        soundingDurationBeats: 4,
+        midi: 64,
+        pitchName: 'E4',
+        hand: 'RH',
+      }),
+      // Tied continuation should NOT create a duplicate bar
+      makeNote({
+        id: 'tied_cont',
+        measureIndex: 1,
+        measureNumber: 2,
+        beatInMeasure: 0,
+        startBeat: 4,
+        durationBeats: 2,
+        soundingDurationBeats: 2,
+        midi: 64,
+        pitchName: 'E4',
+        hand: 'RH',
+        isTiedContinuation: true,
+      }),
+      // Note starting at m.2 beat 2 and tying past system end (beat 8 -> beat 10)
+      makeNote({
+        id: 'tied_past_sys',
+        measureIndex: 1,
+        measureNumber: 2,
+        beatInMeasure: 2,
+        startBeat: 6,
+        durationBeats: 2,
+        soundingDurationBeats: 4,
+        midi: 67,
+        pitchName: 'G4',
+        hand: 'RH',
+      }),
+    ];
+
+    const bars = buildSystemRollBars(sysMeasures, notes, 96, 520, true);
+    expect(bars).toHaveLength(3);
+
+    const whole = bars.find((b) => b.noteId === 'whole_m1')!;
+    expect(whole.startX).toBeCloseTo(106.5, 1);
+    expect(whole.endX).toBeCloseTo(298, 1);
+    expect(whole.clippedLeft).toBe(false);
+    expect(whole.clippedRight).toBe(false);
+
+    const bridged = bars.find((b) => b.noteId === 'tied_across_bar')!;
+    expect(bridged.startX).toBeCloseTo(206.5, 1);
+    expect(bridged.endX).toBeCloseTo(420, 1); // cleanly crosses barline at 300 into m.2 beat 2!
+    expect(bridged.clippedRight).toBe(false);
+
+    const clipped = bars.find((b) => b.noteId === 'tied_past_sys')!;
+    expect(clipped.clippedRight).toBe(true);
+    expect(clipped.endX).toBeCloseTo(520, 1);
+  });
+
+  it('computes a readable vertical pitch range with minimum octave padding and bounded height', () => {
+    const narrow = computePitchRange([
+      {
+        noteId: 'a',
+        midi: 60,
+        pitchName: 'C4',
+        hand: 'RH',
+        voiceIndex: 1,
+        measureNumber: 1,
+        beatInMeasure: 0,
+        durationBeats: 1,
+        startX: 100,
+        endX: 140,
+        clippedLeft: false,
+        clippedRight: false,
+      },
+      {
+        noteId: 'b',
+        midi: 64,
+        pitchName: 'E4',
+        hand: 'RH',
+        voiceIndex: 1,
+        measureNumber: 1,
+        beatInMeasure: 1,
+        durationBeats: 1,
+        startX: 145,
+        endX: 185,
+        clippedLeft: false,
+        clippedRight: false,
+      },
+    ]);
+    expect(narrow.semitoneCount).toBeGreaterThanOrEqual(14);
+    expect(narrow.minMidi).toBeLessThan(60);
+    expect(narrow.maxMidi).toBeGreaterThan(64);
+    expect(narrow.totalHeight).toBeGreaterThanOrEqual(86);
+    expect(narrow.totalHeight).toBeLessThanOrEqual(122);
+
+    // Viewport-filling mode expands to fill available height under the sheet row cleanly
+    const targetBoth = computeTargetPianoRollHeightSvg(620, 0.95, 'both');
+    const targetSingle = computeTargetPianoRollHeightSvg(620, 0.95, 'RH');
+    expect(targetBoth).toBeGreaterThan(320);
+    expect(targetSingle).toBeGreaterThan(targetBoth);
+
+    const wideFilled = computePitchRange(
+      [
+        {
+          noteId: 'lo',
+          midi: 48,
+          pitchName: 'C3',
+          hand: 'LH',
+          voiceIndex: 2,
+          measureNumber: 1,
+          beatInMeasure: 0,
+          durationBeats: 4,
+          startX: 100,
+          endX: 300,
+          clippedLeft: false,
+          clippedRight: false,
+        },
+        {
+          noteId: 'hi',
+          midi: 76,
+          pitchName: 'E5',
+          hand: 'RH',
+          voiceIndex: 1,
+          measureNumber: 1,
+          beatInMeasure: 0,
+          durationBeats: 1,
+          startX: 100,
+          endX: 150,
+          clippedLeft: false,
+          clippedRight: false,
+        },
+      ],
+      130,
+      targetBoth,
+      14,
+      true,
+      22,
+    );
+    expect(wideFilled.totalHeight).toBe(targetBoth);
+    expect(wideFilled.rowHeight).toBeGreaterThan(10);
+  });
+
+  it('keeps key height strictly constant across narrow and wide rows by showing extra unused keyboard', () => {
+    const mkBar = (midi: number) => ({
+      noteId: `b_${midi}`,
+      midi,
+      pitchName: 'C4',
+      hand: 'RH' as const,
+      voiceIndex: 1,
+      measureNumber: 1,
+      beatInMeasure: 0,
+      durationBeats: 1,
+      startX: 100,
+      endX: 140,
+      clippedLeft: false,
+      clippedRight: false,
+    });
+
+    // Row 1 is very narrow (5 semitones: C4..F4); Row 2 is wide (3 octaves: C3..C6)
+    const layouts = computeConstantPieceRollLayout(
+      [
+        [mkBar(60), mkBar(65)],
+        [mkBar(48), mkBar(84)],
+      ],
+      340,
+      11.5,
+      6.5,
+    );
+
+    expect(layouts).toHaveLength(2);
+    // Identical constant key size and total height on BOTH narrow and wide rows!
+    expect(layouts[0].rowHeight).toBeCloseTo(layouts[1].rowHeight, 5);
+    expect(layouts[0].semitoneCount).toBe(layouts[1].semitoneCount);
+    expect(layouts[0].totalHeight).toBe(340);
+    expect(layouts[1].totalHeight).toBe(340);
+    // Narrow row shows plenty of extra unused keyboard instead of inflating key height
+    expect(layouts[0].semitoneCount).toBeGreaterThanOrEqual(39);
+    expect(layouts[0].minMidi).toBeLessThanOrEqual(47);
+    expect(layouts[0].maxMidi).toBeGreaterThanOrEqual(85);
   });
 });

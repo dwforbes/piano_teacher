@@ -34,6 +34,11 @@ body,
   min-height: 100vh;
 }
 
+.app-shell.piano-roll-viewport {
+  height: 100vh;
+  overflow: hidden;
+}
+
 /* ---- Topbar ---- */
 .topbar {
   display: flex;
@@ -896,10 +901,18 @@ body,
   min-height: 270px;
   max-height: 48vh;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   background: #ffffff;
   color: #0f172a;
   position: relative;
   border-bottom: 2px solid var(--border);
+}
+
+.app-shell.piano-roll-viewport .sheet-stage {
+  flex: 1 1 0;
+  min-height: 220px;
+  max-height: none;
 }
 
 .sheet-viewer-shell {

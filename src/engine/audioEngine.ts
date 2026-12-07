@@ -158,6 +158,200 @@ function stripNonAttackVcslRegions(vcsl: Versilian): void {
 }
 
 /**
+ * Bakes a phase-aligned, raised-cosine crossfaded seamless loop directly into decoded PCM
+ * channel buffers for sustained instruments (e.g. Church Organ & Reed Organ).
+ *
+ * Why this is needed: MusyngKite's external `*-loop.json` metadata dumps unscaled SF2 sample
+ * offsets identically across 5-octave spans (e.g. A0–C5 all `[19248, 57022]`) onto lossy
+ * OGG/MP3 pre-rendered notes, and Web Audio's `AudioBufferSourceNode` performs a hard
+ * zero-crossfade jump at `loopEnd -> loopStart`, producing a sharp rhythmic click on every wrap.
+ *
+ * By locating the steady sustained body, phase-aligning `loopEnd` via cross-correlation, and
+ * baking an 80ms Hann crossfade from the pre-loop audio into the end of the loop, the wrap
+ * from `loopEnd - 1` to `loopStart` becomes continuous in both amplitude and slope (zero click).
+ */
+export function bakeSeamlessLoopChannelData(
+  channels: Float32Array[],
+  sampleRate: number,
+): { loopStart: number; loopEnd: number } | null {
+  const ch0 = channels[0];
+  if (!ch0 || sampleRate <= 0) return null;
+  const totalLen = ch0.length;
+  const durationSec = totalLen / sampleRate;
+  if (durationSec < 0.85) return null;
+
+  // Measure RMS energy in 20ms windows to isolate the steady sustained organ body
+  const winLen = Math.max(64, Math.round(0.02 * sampleRate));
+  const numWins = Math.floor(totalLen / winLen);
+  if (numWins < 20) return null;
+
+  const rms = new Float32Array(numWins);
+  let peakRms = 0;
+  const attackSkipWins = Math.floor(0.15 / 0.02);
+  for (let w = 0; w < numWins; w++) {
+    let sumSq = 0;
+    const base = w * winLen;
+    for (let i = 0; i < winLen; i++) {
+      const s = ch0[base + i];
+      sumSq += s * s;
+    }
+    const r = Math.sqrt(sumSq / winLen);
+    rms[w] = r;
+    if (w >= attackSkipWins && r > peakRms) peakRms = r;
+  }
+  if (peakRms < 1e-4) return null;
+
+  // Find longest steady sustain region (>= 55% of peak RMS) after the initial 0.30s pipe attack
+  const minStartWin = Math.min(numWins - 1, Math.floor(0.3 / 0.02));
+  const thresh = peakRms * 0.55;
+  let sustainStartWin = -1;
+  let sustainEndWin = -1;
+  for (let w = minStartWin; w < numWins; w++) {
+    if (rms[w] >= thresh) {
+      if (sustainStartWin < 0) sustainStartWin = w;
+      sustainEndWin = w;
+    } else if (sustainStartWin >= 0 && sustainEndWin - sustainStartWin >= 20) {
+      break;
+    }
+  }
+  if (sustainStartWin < 0) return null;
+
+  const sustainStartIdx = sustainStartWin * winLen;
+  // Pull back slightly from the start of the fade-out tail
+  const sustainEndIdx = Math.min(
+    totalLen - Math.round(0.05 * sampleRate),
+    Math.max(sustainStartIdx, (sustainEndWin - 4) * winLen),
+  );
+  const sustainLen = sustainEndIdx - sustainStartIdx;
+  if (sustainLen < Math.round(0.45 * sampleRate)) return null;
+
+  const xfSamples = Math.min(
+    Math.round(0.08 * sampleRate),
+    Math.floor(sustainLen * 0.22),
+  );
+  if (xfSamples < 128) return null;
+
+  const loopStartIdx = sustainStartIdx + xfSamples;
+  const maxLoopLen = Math.round(1.6 * sampleRate);
+  const searchRadius = Math.min(
+    Math.round(0.025 * sampleRate),
+    Math.floor((sustainEndIdx - loopStartIdx) * 0.15),
+  );
+  const rawLoopEndIdx = Math.min(sustainEndIdx - searchRadius - 1, loopStartIdx + maxLoopLen);
+  if (rawLoopEndIdx - loopStartIdx < Math.round(0.32 * sampleRate)) return null;
+
+  // Phase-align `loopEnd` to `loopStart` using normalized cross-correlation over a 15ms window
+  const corrLen = Math.min(Math.round(0.015 * sampleRate), xfSamples);
+  const refStart = loopStartIdx - corrLen;
+  let refEnergy = 0;
+  for (let i = 0; i < corrLen; i++) {
+    const v = ch0[refStart + i];
+    refEnergy += v * v;
+  }
+
+  let bestLoopEndIdx = rawLoopEndIdx;
+  if (refEnergy > 1e-8 && searchRadius > 4) {
+    const evalCorr = (candEnd: number): number => {
+      const cStart = candEnd - corrLen;
+      let dot = 0;
+      let cEnergy = 0;
+      for (let i = 0; i < corrLen; i++) {
+        const a = ch0[refStart + i];
+        const b = ch0[cStart + i];
+        dot += a * b;
+        cEnergy += b * b;
+      }
+      if (cEnergy <= 1e-8) return -1;
+      return dot / Math.sqrt(refEnergy * cEnergy);
+    };
+
+    let bestScore = -2;
+    // Coarse pass (step 2 samples) then fine refinement (±2 samples)
+    for (let off = -searchRadius; off <= searchRadius; off += 2) {
+      const cand = rawLoopEndIdx + off;
+      const sc = evalCorr(cand);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestLoopEndIdx = cand;
+      }
+    }
+    const coarseBest = bestLoopEndIdx;
+    for (let off = -2; off <= 2; off++) {
+      const cand = coarseBest + off;
+      if (cand >= rawLoopEndIdx - searchRadius && cand <= rawLoopEndIdx + searchRadius) {
+        const sc = evalCorr(cand);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestLoopEndIdx = cand;
+        }
+      }
+    }
+  }
+
+  // Bake raised-cosine (Hann) crossfade into the last `xfSamples` before `bestLoopEndIdx`
+  // using the `xfSamples` immediately preceding `loopStartIdx` so wrap-around is exact & click-free
+  for (const ch of channels) {
+    if (ch.length < bestLoopEndIdx) continue;
+    const tailBase = bestLoopEndIdx - xfSamples;
+    const preBase = loopStartIdx - xfSamples;
+    for (let k = 0; k < xfSamples; k++) {
+      const t = (k + 1) / (xfSamples + 1);
+      const w = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      ch[tailBase + k] = (1 - w) * ch[tailBase + k] + w * ch[preBase + k];
+    }
+  }
+
+  return {
+    loopStart: loopStartIdx / sampleRate,
+    loopEnd: bestLoopEndIdx / sampleRate,
+  };
+}
+
+function applySeamlessSoundfontLoops(sf: Soundfont): void {
+  const internal = sf as unknown as {
+    player?: { buffers?: Record<string, AudioBuffer> };
+    group?: {
+      regions?: Array<{
+        sampleName?: string;
+        sample?: { loop?: boolean; loopStart?: number; loopEnd?: number };
+      }>;
+    };
+  };
+
+  const buffers = internal.player?.buffers;
+  const regions = internal.group?.regions;
+  if (!buffers || !Array.isArray(regions)) return;
+
+  const bakedBySample = new Map<string, { loopStart: number; loopEnd: number } | null>();
+  for (const region of regions) {
+    const name = region.sampleName;
+    if (!name) continue;
+    let loop = bakedBySample.get(name);
+    if (loop === undefined) {
+      const buf = buffers[name];
+      if (buf) {
+        const channels: Float32Array[] = [];
+        for (let c = 0; c < buf.numberOfChannels; c++) {
+          channels.push(buf.getChannelData(c));
+        }
+        loop = bakeSeamlessLoopChannelData(channels, buf.sampleRate);
+      } else {
+        loop = null;
+      }
+      bakedBySample.set(name, loop);
+    }
+    if (loop) {
+      region.sample = {
+        ...(region.sample ?? {}),
+        loop: true,
+        loopStart: loop.loopStart,
+        loopEnd: loop.loopEnd,
+      };
+    }
+  }
+}
+
+/**
  * Low-latency Web Audio Multi-Instrument Engine:
  * - Zero-latency offline synths (Warm Piano + Plucked Harpsichord)
  * - Cached sampled instruments via smplr (Grand Piano, Harpsichord, Pipe Organ,
@@ -178,6 +372,7 @@ export class PianoAudioEngine {
   private loadedPlayers = new Map<SoundInstrumentId, SampledPlayer>();
   private loadingPromises = new Map<SoundInstrumentId, Promise<SampledPlayer>>();
   private currentInstrument: SoundInstrumentId = 'synth_piano';
+  private instrumentRequestGen = 0;
   private temperament: TemperamentId = 'equal';
   private referencePitch: ReferencePitchId = '440';
   private volume = 0.75;
@@ -257,6 +452,8 @@ export class PianoAudioEngine {
   }
 
   public async setInstrument(id: SoundInstrumentId): Promise<boolean> {
+    const reqGen = ++this.instrumentRequestGen;
+
     if (id === 'synth_piano' || id === 'synth_harpsichord') {
       this.stopLiveVoices();
       this.currentInstrument = id;
@@ -278,6 +475,11 @@ export class PianoAudioEngine {
       const player = await loadPromise;
       this.loadedPlayers.set(id, player);
       this.loadingPromises.delete(id);
+      // If the user already switched to a newer instrument while this one was downloading,
+      // keep the samples cached but don't overwrite their newer selection.
+      if (reqGen !== this.instrumentRequestGen) {
+        return false;
+      }
       this.stopLiveVoices();
       this.currentInstrument = id;
       return true;
@@ -345,16 +547,17 @@ export class PianoAudioEngine {
       return vcsl;
     }
 
-    const soundfontMap: Record<string, { instrument: string; loop: boolean }> = {
-      honkytonk_piano: { instrument: 'honkytonk_piano', loop: false },
-      harpsichord: { instrument: 'harpsichord', loop: false },
-      church_organ: { instrument: 'church_organ', loop: true },
-      // MusyngKite's reed_organ-loop.json has broken ~38ms micro-loops that buzz horribly after OGG encoding;
-      // the full OGG samples are already ~3-4s long and play cleanly without loop metadata.
-      reed_organ: { instrument: 'reed_organ', loop: false },
-      clavinet: { instrument: 'clavinet', loop: false },
-      celesta: { instrument: 'celesta', loop: false },
-      strings: { instrument: 'string_ensemble_1', loop: false },
+    const soundfontMap: Record<string, { instrument: string; seamlessLoop: boolean }> = {
+      honkytonk_piano: { instrument: 'honkytonk_piano', seamlessLoop: false },
+      harpsichord: { instrument: 'harpsichord', seamlessLoop: false },
+      // MusyngKite's external `*-loop.json` uses unscaled SF2 sample indices copied across 5-octave spans
+      // onto lossy OGG/MP3 notes, causing hard clicks (Church Organ) or ~26 Hz buzzing (Reed Organ).
+      // Instead we load raw buffers (`loadLoopData: false`) and bake phase-aligned 80ms crossfaded loops!
+      church_organ: { instrument: 'church_organ', seamlessLoop: true },
+      reed_organ: { instrument: 'reed_organ', seamlessLoop: true },
+      clavinet: { instrument: 'clavinet', seamlessLoop: false },
+      celesta: { instrument: 'celesta', seamlessLoop: false },
+      strings: { instrument: 'string_ensemble_1', seamlessLoop: false },
     };
 
     const spec = soundfontMap[id];
@@ -364,11 +567,14 @@ export class PianoAudioEngine {
     const sf = new Soundfont(ctx, {
       instrument: spec.instrument,
       kit: 'MusyngKite',
-      loadLoopData: spec.loop,
+      loadLoopData: false,
       destination,
       storage,
     });
     await sf.load;
+    if (spec.seamlessLoop) {
+      applySeamlessSoundfontLoops(sf);
+    }
     return sf;
   }
 

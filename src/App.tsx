@@ -141,6 +141,8 @@ export function App() {
   const [lastRawMidi, setLastRawMidi] = useState<MidiRawSignal | null>(null);
   const [midiActionToast, setMidiActionToast] = useState<string | null>(null);
   const [instrumentId, setInstrumentId] = useState<SoundInstrumentId>(initialSettings.instrumentId);
+  const [pendingInstrumentId, setPendingInstrumentId] = useState<SoundInstrumentId | null>(null);
+  const instrumentReqGenRef = useRef(0);
   const [volume, setVolume] = useState<number>(initialSettings.volume);
   const lastNonZeroVolumeRef = useRef<number>(
     initialSettings.volume > 0.05 ? initialSettings.volume : 0.75,
@@ -180,6 +182,7 @@ export function App() {
   const [showAutoFingering, setShowAutoFingering] = useState(initialSettings.showAutoFingering);
   const [showScoreFingerings, setShowScoreFingerings] = useState(initialSettings.showScoreFingerings);
   const [showChordHints, setShowChordHints] = useState(initialSettings.showChordHints);
+  const [showPianoRoll, setShowPianoRoll] = useState(initialSettings.showPianoRoll);
   const [showDifficultyDetails, setShowDifficultyDetails] = useState(false);
   const [showStructurePanel, setShowStructurePanel] = useState(false);
   const [pinnedPatternId, setPinnedPatternId] = useState<string | null>(null);
@@ -290,6 +293,14 @@ export function App() {
           !activeVoiceKeys.has(n.voiceKey),
       ),
     [score, startMeasure, endMeasure, activeHands, activeVoiceKeys],
+  );
+
+  const pianoRollNotes = useMemo(
+    () =>
+      score.notes.filter(
+        (n) => !n.isTiedContinuation && activeHands[n.hand] && activeVoiceKeys.has(n.voiceKey),
+      ),
+    [score.notes, activeHands, activeVoiceKeys],
   );
 
   // Build display MusicXML with fingerings injected/stripped above each clef
@@ -670,6 +681,7 @@ export function App() {
       showAutoFingering,
       showScoreFingerings,
       showChordHints,
+      showPianoRoll,
       zoom,
       selectedStarterId: selectedStarterId === 'custom' ? initialSettings.selectedStarterId : selectedStarterId,
     });
@@ -701,6 +713,7 @@ export function App() {
     showAutoFingering,
     showScoreFingerings,
     showChordHints,
+    showPianoRoll,
     zoom,
     selectedStarterId,
     initialSettings.selectedStarterId,
@@ -723,11 +736,19 @@ export function App() {
   useEffect(() => {
     if (initialSettings.instrumentId === 'synth_piano') return;
     let cancelled = false;
+    const reqGen = ++instrumentReqGenRef.current;
+    setPendingInstrumentId(initialSettings.instrumentId);
     setLoadingInstrument(true);
     void audioEngine.setInstrument(initialSettings.instrumentId).then((ok) => {
-      if (cancelled) return;
+      if (cancelled || reqGen !== instrumentReqGenRef.current) return;
+      setPendingInstrumentId(null);
       setLoadingInstrument(false);
-      if (!ok) {
+      if (ok) {
+        if (isPlayingRef.current && modeRef.current === 'listen' && !inCountInRef.current) {
+          const beatNow = currentTimedBeatRef.current ?? undefined;
+          restartLoopFnRef.current?.(tempoPercentRef.current, beatNow);
+        }
+      } else {
         setInstrumentId('synth_piano');
       }
     });
@@ -2029,13 +2050,38 @@ export function App() {
     }
   };
 
-  // Switch instrument voice (offline synth or cached smplr sampled instrument)
+  // Switch instrument voice (offline synth or cached smplr sampled instrument).
+  // Takes effect immediately (or as soon as samples finish loading) even mid-playback!
   const handleInstrumentChange = async (nextId: SoundInstrumentId) => {
-    setLoadingInstrument(true);
+    const reqGen = ++instrumentReqGenRef.current;
+    const alreadyLoaded = audioEngine.isInstrumentLoaded(nextId);
+    if (!alreadyLoaded) {
+      setPendingInstrumentId(nextId);
+      setLoadingInstrument(true);
+    }
+
     const ok = await audioEngine.setInstrument(nextId);
+    // Ignore stale completions if the user picked another instrument while this one downloaded
+    if (reqGen !== instrumentReqGenRef.current) return;
+
+    setPendingInstrumentId(null);
     setLoadingInstrument(false);
+
     if (ok) {
       setInstrumentId(nextId);
+      // If Listen mode (or Rhythm mode with active backing voices) is currently playing,
+      // seamlessly reschedule remaining notes in place on the new instrument without restarting!
+      if (isPlayingRef.current && modeRef.current !== 'wait') {
+        const needsReschedule =
+          modeRef.current === 'listen' ||
+          (modeRef.current === 'rhythm' && backingOnRef.current && loopNotesBacking.length > 0);
+        if (needsReschedule) {
+          const beatNow = inCountInRef.current
+            ? undefined
+            : (currentTimedBeatRef.current ?? undefined);
+          restartLoopFnRef.current?.(tempoPercentRef.current, beatNow);
+        }
+      }
     } else {
       setUploadError(
         `Could not download samples for "${nextId}" (check internet connection). Staying on current sound.`,
@@ -2290,8 +2336,11 @@ export function App() {
 
   const keyRange = KEY_RANGES[keyRangeKey];
 
+  const lockPianoRollViewport =
+    showPianoRoll && !showDifficultyDetails && !showStructurePanel && !showMidiMap;
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${lockPianoRollViewport ? 'piano-roll-viewport' : ''}`}>
       {/* Top Bar */}
       <header className="topbar">
         <div className="brand-group">
@@ -2364,15 +2413,14 @@ export function App() {
             <Volume2 size={14} />
             <select
               className="instrument-select"
-              value={instrumentId}
-              disabled={loadingInstrument}
+              value={pendingInstrumentId ?? instrumentId}
               onChange={(e) => void handleInstrumentChange(e.target.value as SoundInstrumentId)}
             >
               {Array.from(new Set(INSTRUMENT_OPTIONS.map((o) => o.group))).map((grp) => (
                 <optgroup key={grp} label={grp}>
                   {INSTRUMENT_OPTIONS.filter((o) => o.group === grp).map((opt) => (
                     <option key={opt.id} value={opt.id}>
-                      {loadingInstrument && opt.id === instrumentId
+                      {loadingInstrument && opt.id === (pendingInstrumentId ?? instrumentId)
                         ? `Loading ${opt.label}...`
                         : opt.label}
                     </option>
@@ -2964,6 +3012,15 @@ export function App() {
           >
             Chords
           </button>
+          <button
+            type="button"
+            className={`chip ${showPianoRoll ? 'active' : ''}`}
+            onClick={() => setShowPianoRoll((v) => !v)}
+            aria-pressed={showPianoRoll}
+            title="Show an optional horizontally correlated Piano Roll study strip with a vertical mini keyboard under each sheet music row"
+          >
+            Piano Roll
+          </button>
 
           <button
             type="button"
@@ -3247,7 +3304,13 @@ export function App() {
           endMeasure={endMeasure}
           focusLoopOnly={focusLoopOnly}
           showScoreFingerings={showScoreFingerings}
+          showAutoFingering={showAutoFingering}
           showChordHints={showChordHints}
+          showPianoRoll={showPianoRoll}
+          scoreNotes={pianoRollNotes}
+          scoreMeasures={score.measures}
+          colorMode={colorMode}
+          pressedMidis={pressedMidis}
           chordSpans={chordSpans}
           highlightedPattern={highlightedPattern}
           handFilter={handFilter}

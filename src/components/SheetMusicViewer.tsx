@@ -2,11 +2,26 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, X } from 'lucide-react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import { ChordBreakdown, ChordSpan, describeChordSpan } from '../engine/chordAnalyzer';
+import {
+  BeatXAnchor,
+  buildSystemRollBars,
+  computeConstantPieceRollLayout,
+  computeTargetPianoRollHeightSvg,
+  indexMeasuresByNumber,
+  interpolateBeatToX,
+  isBlackKeyMidi,
+  MeasureRollGeometry,
+  PianoRollBar,
+  systemBeatToX,
+} from '../engine/pianoRollLayout';
 import { RecurringPattern } from '../engine/structureAnalyzer';
 import { audioEngine } from '../engine/audioEngine';
 import {
+  ColorMode,
   Hand,
   HandFilter,
+  MeasureInfo,
+  NoteEvent,
   SheetHoldStatus,
   SheetNoteMark,
   SheetNoteStatus,
@@ -15,6 +30,8 @@ import {
 
 const SCORE_RH_FINGER_COLOR = '#0284c7'; // Crisp sky-blue on white paper (matches RH)
 const SCORE_LH_FINGER_COLOR = '#7c3aed'; // Crisp violet on white paper (matches LH)
+const PR_RH_BADGE_COLOR = '#0369a1';
+const PR_LH_BADGE_COLOR = '#6d28d9';
 const PLACEMENT_ABOVE = 0; // OSMD PlacementEnum.Above
 
 const NOTE_STATUS_COLORS: Record<SheetNoteStatus, string> = {
@@ -83,7 +100,13 @@ interface SheetMusicViewerProps {
   endMeasure: number;
   focusLoopOnly: boolean;
   showScoreFingerings: boolean;
+  showAutoFingering: boolean;
   showChordHints: boolean;
+  showPianoRoll: boolean;
+  scoreNotes: NoteEvent[];
+  scoreMeasures: MeasureInfo[];
+  colorMode: ColorMode;
+  pressedMidis?: Set<number>;
   chordSpans: ChordSpan[];
   highlightedPattern?: RecurringPattern | null;
   handFilter: HandFilter;
@@ -96,6 +119,17 @@ interface SheetMusicViewerProps {
   isPlaying: boolean;
   /** Called when the user clicks any note/beat on the rendered sheet music */
   onSeekToPosition?: (measureNumber: number, beatInMeasure: number) => void;
+}
+
+interface RenderedPianoRollSystem {
+  svg: SVGSVGElement;
+  measureNumbers: Set<number>;
+  measures: MeasureRollGeometry[];
+  rollTopY: number;
+  rollBottomY: number;
+  gridLeftX: number;
+  systemRightX: number;
+  playheadLine: SVGLineElement;
 }
 
 interface ClickableNoteTarget {
@@ -781,7 +815,13 @@ function resolveOsmdTextOverlaps(container: HTMLDivElement | null): void {
 
   for (const svg of svgs) {
     const textEls = Array.from(svg.querySelectorAll('text')).filter((el) => {
-      if (el.closest('.clavier-chord-layer') || el.closest('.clavier-phantom-layer')) return false;
+      if (
+        el.closest('.clavier-chord-layer') ||
+        el.closest('.clavier-phantom-layer') ||
+        el.closest('.clavier-pianoroll-layer')
+      ) {
+        return false;
+      }
       const txt = (el.textContent ?? '').trim();
       if (txt.length < 2) return false;
       // Don't touch single-digit fingerings or short measure numbers
@@ -933,7 +973,13 @@ function applyChordHintsOverlay(
         y2: number;
       }> = [];
       svg.querySelectorAll('text').forEach((el) => {
-        if (el.closest('.clavier-chord-layer') || el.closest('.clavier-phantom-layer')) return;
+        if (
+          el.closest('.clavier-chord-layer') ||
+          el.closest('.clavier-phantom-layer') ||
+          el.closest('.clavier-pianoroll-layer')
+        ) {
+          return;
+        }
         const txt = (el.textContent ?? '').trim();
         if (!txt || /^[1-5]$/.test(txt)) return;
         try {
@@ -1392,13 +1438,865 @@ function applyPatternHighlightOverlay(
   }
 }
 
+/**
+ * Updates live accuracy tinting (emerald/amber/crimson) on Piano Roll note bars
+ * without rebuilding the SVG layer.
+ */
+function updatePianoRollMarks(
+  container: HTMLDivElement | null,
+  noteMarks: SheetNoteMark[],
+): void {
+  if (!container) return;
+  const bars = container.querySelectorAll<SVGRectElement>('.clavier-pr-bar');
+  if (bars.length === 0) return;
+
+  const markMap = new Map<string, SheetNoteStatus>();
+  for (const m of noteMarks) {
+    const beatKey = Math.round(m.beatInMeasure * 24);
+    const key = `${m.measureNumber}:${beatKey}:${m.midi}`;
+    const existing = markMap.get(key);
+    if (!existing || m.status === 'wrong' || (m.status === 'warn' && existing === 'correct')) {
+      markMap.set(key, m.status);
+    }
+  }
+
+  bars.forEach((rect) => {
+    const mNum = rect.getAttribute('data-pr-measure');
+    const beatKeyStr = rect.getAttribute('data-pr-beatkey');
+    const midi = rect.getAttribute('data-pr-midi');
+    const baseFill = rect.getAttribute('data-base-fill') ?? '#0284c7';
+    if (!mNum || !beatKeyStr || !midi) return;
+    const bk = Number(beatKeyStr);
+    const status =
+      markMap.get(`${mNum}:${bk}:${midi}`) ??
+      markMap.get(`${mNum}:${bk - 1}:${midi}`) ??
+      markMap.get(`${mNum}:${bk + 1}:${midi}`);
+    rect.setAttribute('fill', status ? NOTE_STATUS_COLORS[status] : baseFill);
+  });
+}
+
+/**
+ * Highlights currently pressed MIDI keys directly on every system's vertical mini keyboard
+ * using the RH (sky-blue) / LH (violet) hand colors.
+ */
+function updatePianoRollPressedKeys(
+  container: HTMLDivElement | null,
+  pressedMidis?: Set<number>,
+): void {
+  if (!container) return;
+  const keys = container.querySelectorAll<SVGRectElement>('.clavier-pr-key');
+  if (keys.length === 0) return;
+
+  keys.forEach((rect) => {
+    const midi = Number(rect.getAttribute('data-kb-midi'));
+    const isBlack = rect.getAttribute('data-kb-black') === '1';
+    const hand = rect.getAttribute('data-kb-hand') === 'LH' ? 'LH' : 'RH';
+    const isMiddleC = midi === 60;
+    const isPressed = Boolean(pressedMidis && pressedMidis.has(midi));
+    if (isPressed) {
+      if (hand === 'LH') {
+        rect.setAttribute('fill', isBlack ? '#7c3aed' : '#c4b5fd');
+      } else {
+        rect.setAttribute('fill', isBlack ? '#0284c7' : '#7dd3fc');
+      }
+    } else if (isBlack) {
+      rect.setAttribute('fill', '#1e293b');
+    } else {
+      rect.setAttribute('fill', isMiddleC ? '#eef2ff' : '#ffffff');
+    }
+  });
+}
+
+/**
+ * Moves the live vertical playhead line across the Piano Roll system containing the cursor.
+ */
+function updatePianoRollPlayhead(
+  systems: RenderedPianoRollSystem[],
+  cursorMeasureNumber: number | null,
+  cursorBeatInMeasure: number,
+  measureInfoByNum: Map<number, MeasureInfo>,
+): void {
+  if (systems.length === 0) return;
+  const mInfo = cursorMeasureNumber !== null ? measureInfoByNum.get(cursorMeasureNumber) : undefined;
+  const absBeat = mInfo ? mInfo.startBeat + Math.max(0, cursorBeatInMeasure) : null;
+
+  for (const sys of systems) {
+    if (cursorMeasureNumber !== null && absBeat !== null && sys.measureNumbers.has(cursorMeasureNumber)) {
+      const rawX = systemBeatToX(absBeat, sys.measures);
+      if (rawX !== null) {
+        const x = Math.max(sys.gridLeftX, Math.min(sys.systemRightX, rawX));
+        sys.playheadLine.setAttribute('x1', x.toFixed(1));
+        sys.playheadLine.setAttribute('x2', x.toFixed(1));
+        sys.playheadLine.setAttribute('opacity', '0.88');
+        continue;
+      }
+    }
+    sys.playheadLine.setAttribute('opacity', '0');
+  }
+}
+
+/**
+ * Renders a horizontally correlated Piano Roll study strip (with a vertically oriented
+ * mini piano keyboard in the left clef gutter and duration-accurate note bars aligned 1:1
+ * with the noteheads directly above) underneath every engraved grand-staff system.
+ */
+function applyPianoRollOverlay(
+  osmd: OpenSheetMusicDisplay,
+  container: HTMLDivElement | null,
+  showPianoRoll: boolean,
+  scoreNotes: NoteEvent[],
+  scoreMeasures: MeasureInfo[],
+  _colorMode: ColorMode,
+  showAutoFingering: boolean,
+  noteMarks: SheetNoteMark[],
+  pressedMidis: Set<number> | undefined,
+  zoom: number,
+  stageHeightPx: number,
+  visibleRange?: { start: number; end: number } | null,
+): RenderedPianoRollSystem[] {
+  if (!container) return [];
+
+  // Remove previous Piano Roll layers and restore any expanded SVG viewBox/height
+  container.querySelectorAll('.clavier-pianoroll-layer').forEach((el) => el.remove());
+  container.querySelectorAll<SVGSVGElement>('svg[data-clavier-orig-vb]').forEach((svg) => {
+    const origVb = svg.getAttribute('data-clavier-orig-vb');
+    const origH = svg.getAttribute('data-clavier-orig-h');
+    if (origVb) svg.setAttribute('viewBox', origVb);
+    if (origH) svg.setAttribute('height', origH);
+    svg.removeAttribute('data-clavier-orig-vb');
+    svg.removeAttribute('data-clavier-orig-h');
+  });
+
+  if (!showPianoRoll) return [];
+
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        ParentMusicSystem?: { Id?: number };
+        parentSourceMeasure?: { Duration?: { RealValue?: number } };
+        getVFStave?: () => {
+          getX?: () => number;
+          getWidth?: () => number;
+          getYForLine?: (line: number) => number;
+          getNoteStartX?: () => number;
+          getNoteEndX?: () => number;
+        };
+        staffEntries?: Array<{
+          relInMeasureTimestamp?: { RealValue?: number };
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList) || measureList.length === 0) return [];
+
+  const measureInfoByNum = indexMeasuresByNumber(scoreMeasures);
+
+  interface CollectedSystem {
+    svg: SVGSVGElement;
+    key: string;
+    topLineY: number;
+    bottomLineY: number;
+    lowestContentY: number;
+    measures: MeasureRollGeometry[];
+  }
+
+  const systemsByKey = new Map<string, CollectedSystem>();
+  const orderedSystems: CollectedSystem[] = [];
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow) || measureRow.length === 0) continue;
+    const firstValid = measureRow.find((m) => m && typeof m.MeasureNumber === 'number');
+    if (!firstValid || typeof firstValid.MeasureNumber !== 'number') continue;
+    const mNum = firstValid.MeasureNumber;
+    if (visibleRange && (mNum < visibleRange.start || mNum > visibleRange.end)) continue;
+
+    let barStartX = Infinity;
+    let barEndX = -Infinity;
+    let noteStartX = Infinity;
+    let topLineY = Infinity;
+    let bottomLineY = -Infinity;
+    let lowestContentY = -Infinity;
+    let measureSvg: SVGSVGElement | null = null;
+    let sysId: number | null = null;
+
+    const beatXs = new Map<number, { beat: number; xs: number[] }>();
+
+    for (let staffIdx = 0; staffIdx < measureRow.length; staffIdx++) {
+      const gm = measureRow[staffIdx];
+      if (!gm) continue;
+      if (sysId === null && typeof gm.ParentMusicSystem?.Id === 'number') {
+        sysId = gm.ParentMusicSystem.Id;
+      }
+
+      const st = gm.getVFStave?.();
+      if (st) {
+        const sx = st.getX?.();
+        const sw = st.getWidth?.();
+        const nsx = st.getNoteStartX?.();
+        const y0 = st.getYForLine?.(0);
+        const y4 = st.getYForLine?.(4);
+        if (typeof sx === 'number' && typeof sw === 'number' && sw > 4) {
+          barStartX = Math.min(barStartX, sx);
+          barEndX = Math.max(barEndX, sx + sw);
+        }
+        if (typeof nsx === 'number' && nsx > 0) {
+          noteStartX = Math.min(noteStartX, nsx);
+        }
+        if (typeof y0 === 'number' && y0 > 0) topLineY = Math.min(topLineY, y0);
+        if (typeof y4 === 'number' && y4 > 0) {
+          bottomLineY = Math.max(bottomLineY, y4);
+          lowestContentY = Math.max(lowestContentY, y4 + 10);
+        }
+      }
+
+      if (gm.staffEntries) {
+        const isBottomStaff = staffIdx === measureRow.length - 1;
+        for (const se of gm.staffEntries) {
+          const beat = Math.max(0, (se.relInMeasureTimestamp?.RealValue ?? 0) * 4);
+          const beatKey = Math.round(beat * 24);
+          if (!se.graphicalVoiceEntries) continue;
+
+          for (const gve of se.graphicalVoiceEntries) {
+            const el =
+              gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+            if (!el?.ownerSVGElement) continue;
+            if (!measureSvg) measureSvg = el.ownerSVGElement;
+
+            // Prefer exact notehead bbox when present; fall back to whole staveNote (e.g. rests)
+            const headEl = el.querySelector('.vf-notehead') ?? el;
+            try {
+              const headBb = (headEl as SVGGraphicsElement).getBBox();
+              if (headBb.width > 0) {
+                const cx = headBb.x + headBb.width / 2;
+                const bucket = beatXs.get(beatKey);
+                if (bucket) bucket.xs.push(cx);
+                else beatXs.set(beatKey, { beat, xs: [cx] });
+              }
+              if (isBottomStaff) {
+                const fullBb = (el as SVGGraphicsElement).getBBox();
+                if (fullBb.height > 0) {
+                  // Cap outlier downward extent so a stray huge bbox cannot push the roll off-screen
+                  const cappedBottom = Math.min(bottomLineY + 34, fullBb.y + fullBb.height);
+                  lowestContentY = Math.max(lowestContentY, cappedBottom);
+                }
+              }
+            } catch {
+              // ignore detached SVG element
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      !measureSvg ||
+      !Number.isFinite(barStartX) ||
+      !Number.isFinite(barEndX) ||
+      barEndX <= barStartX + 4 ||
+      !Number.isFinite(topLineY) ||
+      !Number.isFinite(bottomLineY)
+    ) {
+      continue;
+    }
+
+    const mInfo = measureInfoByNum.get(mNum);
+    const durationBeats =
+      mInfo?.durationBeats ??
+      Math.max(0.5, (firstValid.parentSourceMeasure?.Duration?.RealValue ?? 1) * 4);
+    const startBeat = mInfo?.startBeat ?? 0;
+
+    const anchors: BeatXAnchor[] = Array.from(beatXs.values())
+      .map((b) => ({
+        beat: b.beat,
+        x: b.xs.reduce((s, v) => s + v, 0) / b.xs.length,
+      }))
+      .sort((a, b) => a.beat - b.beat);
+
+    const effectiveNoteStartX = Number.isFinite(noteStartX)
+      ? Math.max(barStartX + 4, Math.min(barEndX - 8, noteStartX))
+      : barStartX + 12;
+
+    const svgIdx = Array.from(container.querySelectorAll('svg')).indexOf(measureSvg);
+    const sysKey = `${svgIdx}:${sysId !== null ? `id_${sysId}` : `y_${Math.round(topLineY / 24)}`}`;
+
+    let sys = systemsByKey.get(sysKey);
+    if (!sys) {
+      sys = {
+        svg: measureSvg,
+        key: sysKey,
+        topLineY,
+        bottomLineY,
+        lowestContentY,
+        measures: [],
+      };
+      systemsByKey.set(sysKey, sys);
+      orderedSystems.push(sys);
+    } else {
+      sys.topLineY = Math.min(sys.topLineY, topLineY);
+      sys.bottomLineY = Math.max(sys.bottomLineY, bottomLineY);
+      sys.lowestContentY = Math.max(sys.lowestContentY, lowestContentY);
+    }
+
+    sys.measures.push({
+      measureNumber: mNum,
+      startBeat,
+      durationBeats,
+      barStartX,
+      noteStartX: effectiveNoteStartX,
+      barEndX,
+      anchors,
+    });
+  }
+
+  if (orderedSystems.length === 0) return [];
+
+  // Sort systems top-to-bottom within each SVG so we can measure exact headroom before the next system
+  orderedSystems.sort((a, b) => a.topLineY - b.topLineY);
+
+  const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
+  const maxNeededBottomBySvg = new Map<SVGSVGElement, number>();
+  const getLayer = (svg: SVGSVGElement): SVGGElement => {
+    let g = layerBySvg.get(svg);
+    if (!g) {
+      g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('class', 'clavier-pianoroll-layer');
+      svg.appendChild(g);
+      layerBySvg.set(svg, g);
+    }
+    return g;
+  };
+
+  const renderedSystems: RenderedPianoRollSystem[] = [];
+
+  // Pass 1: Prepare every system's horizontal layout and note bars so we can compute
+  // ONE piece-wide constant key size (rowHeight) and uniform Piano Roll height across all rows.
+  interface PreparedSystem {
+    sys: CollectedSystem;
+    systemRightX: number;
+    gridLeftX: number;
+    kbX: number;
+    kbWidth: number;
+    rollTopY: number;
+    bars: PianoRollBar[];
+    nextSysSameSvg?: CollectedSystem;
+  }
+
+  const preparedSystems: PreparedSystem[] = [];
+  for (let sIdx = 0; sIdx < orderedSystems.length; sIdx++) {
+    const sys = orderedSystems[sIdx];
+    sys.measures.sort((a, b) => a.barStartX - b.barStartX);
+    const firstM = sys.measures[0];
+    const lastM = sys.measures[sys.measures.length - 1];
+    if (!firstM || !lastM) continue;
+
+    const nextSysSameSvg = orderedSystems
+      .slice(sIdx + 1)
+      .find((cand) => cand.svg === sys.svg);
+
+    const systemLeftX = firstM.barStartX;
+    const systemRightX = lastM.barEndX;
+
+    // Position vertical keyboard cleanly in the clef/key/time-sig gutter so the note grid aligns 1:1 with notes
+    const firstAnchorX =
+      firstM.anchors.length > 0 ? Math.min(firstM.noteStartX, firstM.anchors[0].x - 4) : firstM.noteStartX;
+    const gridLeftX = Math.max(systemLeftX + 28, Math.min(systemRightX - 40, firstAnchorX - 4));
+    const rawKbWidth = Math.max(30, Math.min(44, gridLeftX - systemLeftX));
+    const kbX = Math.max(2, gridLeftX - rawKbWidth);
+    const kbWidth = Math.max(24, gridLeftX - kbX);
+
+    const bars = buildSystemRollBars(
+      sys.measures,
+      scoreNotes,
+      gridLeftX,
+      systemRightX,
+      showAutoFingering,
+    );
+
+    const rollTopY = Math.max(sys.bottomLineY + 14, sys.lowestContentY + 8);
+    preparedSystems.push({
+      sys,
+      systemRightX,
+      gridLeftX,
+      kbX,
+      kbWidth,
+      rollTopY,
+      bars,
+      nextSysSameSvg,
+    });
+  }
+
+  if (preparedSystems.length === 0) return [];
+
+  // Measure the exact inner height of `.sheet-stage` (minus `.sheet-viewer-shell` vertical padding)
+  const stageEl = container.closest('.sheet-stage') as HTMLElement | null;
+  const liveStagePx =
+    stageEl && stageEl.clientHeight > 120 ? stageEl.clientHeight : Math.max(240, stageHeightPx);
+  const innerStageSvg = Math.max(180, liveStagePx - 26) / Math.max(0.5, zoom);
+
+  // Compute ONE uniform Piano Roll height that fits row 1 (from top of SVG), scrolled rows,
+  // and every inter-system gap without overflowing `.sheet-stage` or colliding with the next row
+  const firstPrep = preparedSystems[0];
+  const firstRowAvailSvg = innerStageSvg - firstPrep.rollTopY - 8;
+  let maxScrolledHeaderSvg = 0;
+  let minBetweenSystemsCap = Infinity;
+  for (const p of preparedSystems) {
+    maxScrolledHeaderSvg = Math.max(maxScrolledHeaderSvg, p.rollTopY - p.sys.topLineY + 42);
+    if (p.nextSysSameSvg) {
+      minBetweenSystemsCap = Math.min(
+        minBetweenSystemsCap,
+        p.nextSysSameSvg.topLineY - 34 - p.rollTopY,
+      );
+    }
+  }
+  const scrolledRowAvailSvg = innerStageSvg - maxScrolledHeaderSvg - 8;
+  const uniformRollHeightSvg = Math.round(
+    Math.max(
+      110,
+      Math.min(520, firstRowAvailSvg, scrolledRowAvailSvg, minBetweenSystemsCap),
+    ),
+  );
+
+  // Compute constant key height across ALL rows (showing more unused keyboard in narrow-range rows)
+  const pieceLayouts = computeConstantPieceRollLayout(
+    preparedSystems.map((p) => p.bars),
+    uniformRollHeightSvg,
+    11.5,
+    6.5,
+  );
+
+  for (let pIdx = 0; pIdx < preparedSystems.length; pIdx++) {
+    const { sys, systemRightX, gridLeftX, kbX, kbWidth, rollTopY, bars } = preparedSystems[pIdx];
+    const { minMidi, maxMidi, rowHeight, totalHeight } = pieceLayouts[pIdx];
+    const rollBottomY = rollTopY + totalHeight;
+
+    // Infer dominant hand per MIDI pitch in this system so vertical keyboard presses glow in hand colors
+    const midiHandCounts = new Map<number, { rh: number; lh: number }>();
+    for (const bar of bars) {
+      const c = midiHandCounts.get(bar.midi) ?? { rh: 0, lh: 0 };
+      if (bar.hand === 'RH') c.rh++;
+      else c.lh++;
+      midiHandCounts.set(bar.midi, c);
+    }
+    const dominantHandForMidi = (midi: number): Hand => {
+      const c = midiHandCounts.get(midi);
+      if (c) return c.lh > c.rh ? 'LH' : 'RH';
+      return midi < 60 ? 'LH' : 'RH';
+    };
+
+    maxNeededBottomBySvg.set(
+      sys.svg,
+      Math.max(maxNeededBottomBySvg.get(sys.svg) ?? 0, rollBottomY + 8),
+    );
+
+    const layer = getLayer(sys.svg);
+    const sysGroup = document.createElementNS(SVG_NS, 'g');
+    sysGroup.setAttribute('class', 'clavier-pr-system');
+
+    // Outer card shadow/border frame
+    const frameBg = document.createElementNS(SVG_NS, 'rect');
+    frameBg.setAttribute('x', kbX.toFixed(1));
+    frameBg.setAttribute('y', rollTopY.toFixed(1));
+    frameBg.setAttribute('width', (systemRightX - kbX).toFixed(1));
+    frameBg.setAttribute('height', totalHeight.toFixed(1));
+    frameBg.setAttribute('rx', '3');
+    frameBg.setAttribute('fill', '#f8fafc');
+    frameBg.setAttribute('stroke', '#94a3b8');
+    frameBg.setAttribute('stroke-width', '0.9');
+    sysGroup.appendChild(frameBg);
+
+    const yForMidi = (midi: number) => rollTopY + (maxMidi - midi) * rowHeight;
+    const gridWidth = Math.max(10, systemRightX - gridLeftX);
+
+    // 1. Horizontal semitone pitch lanes across the grid
+    for (let m = maxMidi; m >= minMidi; m--) {
+      const y = yForMidi(m);
+      const black = isBlackKeyMidi(m);
+      const pc = ((m % 12) + 12) % 12;
+      const isMiddleC = m === 60;
+
+      if (black || isMiddleC) {
+        const lane = document.createElementNS(SVG_NS, 'rect');
+        lane.setAttribute('x', gridLeftX.toFixed(1));
+        lane.setAttribute('y', y.toFixed(2));
+        lane.setAttribute('width', gridWidth.toFixed(1));
+        lane.setAttribute('height', rowHeight.toFixed(2));
+        lane.setAttribute('fill', isMiddleC ? '#e0e7ff' : '#e6ecf4');
+        lane.setAttribute('fill-opacity', isMiddleC ? '0.68' : '0.82');
+        lane.setAttribute('pointer-events', 'none');
+        sysGroup.appendChild(lane);
+      }
+
+      // Octave C boundary (bottom edge of C) & soft F boundary
+      if (m > minMidi && (pc === 0 || pc === 5)) {
+        const sepY = y + rowHeight;
+        const sep = document.createElementNS(SVG_NS, 'line');
+        sep.setAttribute('x1', gridLeftX.toFixed(1));
+        sep.setAttribute('x2', systemRightX.toFixed(1));
+        sep.setAttribute('y1', sepY.toFixed(2));
+        sep.setAttribute('y2', sepY.toFixed(2));
+        sep.setAttribute('stroke', pc === 0 ? '#94a3b8' : '#cbd5e1');
+        sep.setAttribute('stroke-width', pc === 0 ? '0.85' : '0.55');
+        sep.setAttribute('stroke-opacity', pc === 0 ? '0.7' : '0.6');
+        sep.setAttribute('pointer-events', 'none');
+        sysGroup.appendChild(sep);
+      }
+    }
+
+    // 2. Vertical beat subdivisions & measure barlines aligned 1:1 with the staff above
+    for (let mIdx = 0; mIdx < sys.measures.length; mIdx++) {
+      const m = sys.measures[mIdx];
+
+      // Interior quarter-note beat guide lines
+      const wholeBeats = Math.floor(m.durationBeats - 1e-3);
+      for (let b = 1; b <= wholeBeats; b++) {
+        const bx = interpolateBeatToX(b, m.durationBeats, m.anchors, m.noteStartX, m.barEndX);
+        if (bx <= gridLeftX + 2 || bx >= systemRightX - 2) continue;
+        const beatLine = document.createElementNS(SVG_NS, 'line');
+        beatLine.setAttribute('x1', bx.toFixed(1));
+        beatLine.setAttribute('x2', bx.toFixed(1));
+        beatLine.setAttribute('y1', rollTopY.toFixed(1));
+        beatLine.setAttribute('y2', rollBottomY.toFixed(1));
+        beatLine.setAttribute('stroke', '#cbd5e1');
+        beatLine.setAttribute('stroke-width', '0.7');
+        beatLine.setAttribute('stroke-dasharray', '2 2.5');
+        beatLine.setAttribute('stroke-opacity', '0.7');
+        beatLine.setAttribute('pointer-events', 'none');
+        sysGroup.appendChild(beatLine);
+      }
+
+      // Measure barline (right edge of every interior measure)
+      if (mIdx < sys.measures.length - 1) {
+        const barLine = document.createElementNS(SVG_NS, 'line');
+        barLine.setAttribute('x1', m.barEndX.toFixed(1));
+        barLine.setAttribute('x2', m.barEndX.toFixed(1));
+        barLine.setAttribute('y1', rollTopY.toFixed(1));
+        barLine.setAttribute('y2', rollBottomY.toFixed(1));
+        barLine.setAttribute('stroke', '#64748b');
+        barLine.setAttribute('stroke-width', '1.05');
+        barLine.setAttribute('stroke-opacity', '0.68');
+        barLine.setAttribute('pointer-events', 'none');
+        sysGroup.appendChild(barLine);
+      }
+    }
+
+    // 3. Vertically oriented mini piano keyboard on the left margin
+    const kbBg = document.createElementNS(SVG_NS, 'rect');
+    kbBg.setAttribute('x', kbX.toFixed(1));
+    kbBg.setAttribute('y', rollTopY.toFixed(1));
+    kbBg.setAttribute('width', kbWidth.toFixed(1));
+    kbBg.setAttribute('height', totalHeight.toFixed(1));
+    kbBg.setAttribute('fill', '#ffffff');
+    kbBg.setAttribute('stroke', '#94a3b8');
+    kbBg.setAttribute('stroke-width', '0.8');
+    kbBg.setAttribute('pointer-events', 'none');
+    sysGroup.appendChild(kbBg);
+
+    // 3a. White keys (spanning half of adjacent black-key rows just like a physical keyboard)
+    for (let m = maxMidi; m >= minMidi; m--) {
+      if (isBlackKeyMidi(m)) continue;
+      const laneTop = yForMidi(m);
+      const laneBottom = laneTop + rowHeight;
+      const keyTop =
+        m + 1 <= maxMidi && isBlackKeyMidi(m + 1) ? laneTop - rowHeight * 0.5 : laneTop;
+      const keyBottom =
+        m - 1 >= minMidi && isBlackKeyMidi(m - 1) ? laneBottom + rowHeight * 0.5 : laneBottom;
+      const clampedTop = Math.max(rollTopY, keyTop);
+      const clampedBottom = Math.min(rollBottomY, keyBottom);
+      const kh = Math.max(1, clampedBottom - clampedTop);
+
+      const isMiddleC = m === 60;
+      const wk = document.createElementNS(SVG_NS, 'rect');
+      wk.setAttribute('class', 'clavier-pr-key');
+      wk.setAttribute('data-kb-midi', String(m));
+      wk.setAttribute('data-kb-black', '0');
+      wk.setAttribute('data-kb-hand', dominantHandForMidi(m));
+      wk.setAttribute('x', kbX.toFixed(1));
+      wk.setAttribute('y', clampedTop.toFixed(2));
+      wk.setAttribute('width', kbWidth.toFixed(1));
+      wk.setAttribute('height', kh.toFixed(2));
+      wk.setAttribute('fill', isMiddleC ? '#eef2ff' : '#ffffff');
+      wk.setAttribute('stroke', '#94a3b8');
+      wk.setAttribute('stroke-width', '0.6');
+      wk.setAttribute('pointer-events', 'none');
+      sysGroup.appendChild(wk);
+
+      // Octave C labels (e.g. C3, C4, C5), plus soft F labels when rows are spacious
+      const pc = ((m % 12) + 12) % 12;
+      if (pc === 0 || (pc === 5 && rowHeight >= 11)) {
+        const oct = Math.floor(m / 12) - 1;
+        const lbl = document.createElementNS(SVG_NS, 'text');
+        const fontSize = Math.max(6.2, Math.min(10.2, rowHeight * 0.92));
+        lbl.setAttribute('x', (gridLeftX - 2.4).toFixed(1));
+        lbl.setAttribute('y', (laneTop + rowHeight * 0.5 + fontSize * 0.34).toFixed(2));
+        lbl.setAttribute('text-anchor', 'end');
+        lbl.setAttribute('font-size', fontSize.toFixed(1));
+        lbl.setAttribute('font-weight', isMiddleC ? '800' : pc === 0 ? '700' : '600');
+        lbl.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+        lbl.setAttribute('fill', isMiddleC ? '#4f46e5' : pc === 0 ? '#475569' : '#94a3b8');
+        lbl.setAttribute('pointer-events', 'none');
+        lbl.textContent = pc === 0 ? `C${oct}` : `F${oct}`;
+        sysGroup.appendChild(lbl);
+      }
+    }
+
+    // 3b. Black keys drawn on top (anchored left, facing right into the pitch lanes)
+    const blackKeyW = kbWidth * 0.58;
+    for (let m = maxMidi; m >= minMidi; m--) {
+      if (!isBlackKeyMidi(m)) continue;
+      const y = yForMidi(m);
+      const bk = document.createElementNS(SVG_NS, 'rect');
+      bk.setAttribute('class', 'clavier-pr-key');
+      bk.setAttribute('data-kb-midi', String(m));
+      bk.setAttribute('data-kb-black', '1');
+      bk.setAttribute('data-kb-hand', dominantHandForMidi(m));
+      bk.setAttribute('x', kbX.toFixed(1));
+      bk.setAttribute('y', (y + 0.15).toFixed(2));
+      bk.setAttribute('width', blackKeyW.toFixed(1));
+      bk.setAttribute('height', Math.max(1.4, rowHeight - 0.3).toFixed(2));
+      bk.setAttribute('rx', '1');
+      bk.setAttribute('fill', '#1e293b');
+      bk.setAttribute('stroke', '#0f172a');
+      bk.setAttribute('stroke-width', '0.5');
+      bk.setAttribute('pointer-events', 'none');
+      sysGroup.appendChild(bk);
+    }
+
+    // Crisp vertical divider separating the vertical keyboard from the note roll grid
+    const kbDivider = document.createElementNS(SVG_NS, 'line');
+    kbDivider.setAttribute('x1', gridLeftX.toFixed(1));
+    kbDivider.setAttribute('x2', gridLeftX.toFixed(1));
+    kbDivider.setAttribute('y1', rollTopY.toFixed(1));
+    kbDivider.setAttribute('y2', rollBottomY.toFixed(1));
+    kbDivider.setAttribute('stroke', '#64748b');
+    kbDivider.setAttribute('stroke-width', '1.1');
+    kbDivider.setAttribute('pointer-events', 'none');
+    sysGroup.appendChild(kbDivider);
+
+    // 4. Horizontally correlated Piano Roll note bars (always using RH/LH hand colors)
+    //    plus crisp finger indicator badges rendered on top of every bar
+    const fingerLayer = document.createElementNS(SVG_NS, 'g');
+    fingerLayer.setAttribute('class', 'clavier-pr-fingers');
+    fingerLayer.setAttribute('pointer-events', 'none');
+    const placedBadges: Array<{ x: number; y: number }> = [];
+
+    for (const bar of bars) {
+      if (bar.midi < minMidi || bar.midi > maxMidi) continue;
+      const y = yForMidi(bar.midi) + 0.4;
+      const h = Math.max(2.0, rowHeight - 0.8);
+      const w = Math.max(4.5, bar.endX - bar.startX);
+
+      // Always color keyboard indications by hand (RH sky-blue, LH violet)
+      const baseColor = bar.hand === 'RH' ? SCORE_RH_FINGER_COLOR : SCORE_LH_FINGER_COLOR;
+      const badgeColor = bar.hand === 'RH' ? PR_RH_BADGE_COLOR : PR_LH_BADGE_COLOR;
+
+      const beatKey = Math.round(bar.beatInMeasure * 24);
+      const barGroup = document.createElementNS(SVG_NS, 'g');
+      barGroup.setAttribute('class', 'clavier-pr-bar-group');
+
+      const rect = document.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('class', 'clavier-pr-bar');
+      rect.setAttribute('data-pr-measure', String(bar.measureNumber));
+      rect.setAttribute('data-pr-beatkey', String(beatKey));
+      rect.setAttribute('data-pr-midi', String(bar.midi));
+      rect.setAttribute('data-base-fill', baseColor);
+      rect.setAttribute('x', bar.startX.toFixed(1));
+      rect.setAttribute('y', y.toFixed(2));
+      rect.setAttribute('width', w.toFixed(1));
+      rect.setAttribute('height', h.toFixed(2));
+      rect.setAttribute('rx', w > 7 && h > 3 ? '2' : '1');
+      rect.setAttribute('fill', baseColor);
+      rect.setAttribute('fill-opacity', '0.9');
+      rect.setAttribute('stroke', 'rgba(15, 23, 42, 0.28)');
+      rect.setAttribute('stroke-width', '0.6');
+      barGroup.appendChild(rect);
+
+      // Subtle bright onset cap on the left edge so attacks stand out from sustained holds
+      if (!bar.clippedLeft && w >= 6) {
+        const cap = document.createElementNS(SVG_NS, 'rect');
+        cap.setAttribute('x', (bar.startX + 0.4).toFixed(1));
+        cap.setAttribute('y', (y + 0.4).toFixed(2));
+        cap.setAttribute('width', '2.0');
+        cap.setAttribute('height', Math.max(1, h - 0.8).toFixed(2));
+        cap.setAttribute('rx', '0.8');
+        cap.setAttribute('fill', '#ffffff');
+        cap.setAttribute('fill-opacity', '0.52');
+        cap.setAttribute('pointer-events', 'none');
+        barGroup.appendChild(cap);
+      }
+
+      // Finger indicator badge rendered cleanly over every bar
+      let badgeRightEdge = bar.startX + 3.5;
+      if (bar.finger) {
+        const badgeSize =
+          rowHeight >= 10.5
+            ? Math.min(13.5, Math.max(9.2, h * 0.84))
+            : Math.max(7.8, Math.min(10.2, rowHeight + 2.2));
+        const halfB = badgeSize / 2;
+        let bx =
+          w >= badgeSize + 6
+            ? bar.startX + Math.min(w * 0.42, halfB + 2.6)
+            : bar.startX + w / 2;
+        const by = y + h / 2;
+
+        // Avoid overlap when two simultaneous notes sit a semitone or whole-step apart
+        for (let guard = 0; guard < 3; guard++) {
+          const collides = placedBadges.some(
+            (p) => Math.abs(p.x - bx) < badgeSize - 0.5 && Math.abs(p.y - by) < badgeSize - 0.5,
+          );
+          if (!collides) break;
+          if (bx + badgeSize + 1 <= bar.endX - 1.5) {
+            bx += badgeSize + 1;
+          } else {
+            bx += 3.8;
+          }
+        }
+        placedBadges.push({ x: bx, y: by });
+        badgeRightEdge = bx + halfB + 3.2;
+
+        const badge = document.createElementNS(SVG_NS, 'rect');
+        badge.setAttribute('x', (bx - halfB).toFixed(1));
+        badge.setAttribute('y', (by - halfB).toFixed(2));
+        badge.setAttribute('width', badgeSize.toFixed(1));
+        badge.setAttribute('height', badgeSize.toFixed(1));
+        badge.setAttribute('rx', halfB.toFixed(1));
+        badge.setAttribute('fill', badgeColor);
+        badge.setAttribute('stroke', '#ffffff');
+        badge.setAttribute('stroke-width', rowHeight >= 10 ? '1.0' : '0.85');
+        fingerLayer.appendChild(badge);
+
+        const fFont = Math.max(6.0, Math.min(9.5, badgeSize * 0.74));
+        const fTxt = document.createElementNS(SVG_NS, 'text');
+        fTxt.setAttribute('x', bx.toFixed(1));
+        fTxt.setAttribute('y', (by + fFont * 0.35).toFixed(2));
+        fTxt.setAttribute('text-anchor', 'middle');
+        fTxt.setAttribute('font-size', fFont.toFixed(1));
+        fTxt.setAttribute('font-weight', '800');
+        fTxt.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+        fTxt.setAttribute('fill', '#ffffff');
+        fTxt.textContent = bar.finger;
+        fingerLayer.appendChild(fTxt);
+      }
+
+      // Optional subtle pitch label on wider sustained bars to the right of the finger badge
+      if (rowHeight >= 4.4 && bar.endX - badgeRightEdge >= 18) {
+        const fontSize = Math.max(5.8, Math.min(9.6, h * 0.72));
+        const lbl = document.createElementNS(SVG_NS, 'text');
+        lbl.setAttribute('x', badgeRightEdge.toFixed(1));
+        lbl.setAttribute('y', (y + h / 2 + fontSize * 0.34).toFixed(2));
+        lbl.setAttribute('font-size', fontSize.toFixed(1));
+        lbl.setAttribute('font-weight', '700');
+        lbl.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
+        lbl.setAttribute('fill', '#ffffff');
+        lbl.setAttribute('fill-opacity', '0.94');
+        lbl.setAttribute('pointer-events', 'none');
+        lbl.textContent = bar.pitchName;
+        barGroup.appendChild(lbl);
+      }
+
+      // Hover tooltip with exact pitch, hand, measure & hold duration
+      const durFmt = Number.isInteger(bar.durationBeats)
+        ? `${bar.durationBeats}`
+        : bar.durationBeats.toFixed(2).replace(/\.?0+$/, '');
+      const tip = document.createElementNS(SVG_NS, 'title');
+      tip.textContent = `${bar.pitchName} · ${bar.hand}${bar.finger ? ` (f.${bar.finger})` : ''} · ${durFmt} ${bar.durationBeats === 1 ? 'beat' : 'beats'} · m.${bar.measureNumber}`;
+      barGroup.appendChild(tip);
+
+      sysGroup.appendChild(barGroup);
+    }
+
+    sysGroup.appendChild(fingerLayer);
+
+    // 5. Live synchronized playhead line (updated smoothly as cursor moves)
+    const playhead = document.createElementNS(SVG_NS, 'line');
+    playhead.setAttribute('class', 'clavier-pr-playhead');
+    playhead.setAttribute('x1', gridLeftX.toFixed(1));
+    playhead.setAttribute('x2', gridLeftX.toFixed(1));
+    playhead.setAttribute('y1', (rollTopY - 2).toFixed(1));
+    playhead.setAttribute('y2', (rollBottomY + 2).toFixed(1));
+    playhead.setAttribute('stroke', '#0284c7');
+    playhead.setAttribute('stroke-width', '2');
+    playhead.setAttribute('stroke-linecap', 'round');
+    playhead.setAttribute('opacity', '0');
+    playhead.setAttribute('pointer-events', 'none');
+    sysGroup.appendChild(playhead);
+
+    // Subtle crisp outer border drawn on top so edges stay razor clean
+    const outerStroke = document.createElementNS(SVG_NS, 'rect');
+    outerStroke.setAttribute('x', kbX.toFixed(1));
+    outerStroke.setAttribute('y', rollTopY.toFixed(1));
+    outerStroke.setAttribute('width', (systemRightX - kbX).toFixed(1));
+    outerStroke.setAttribute('height', totalHeight.toFixed(1));
+    outerStroke.setAttribute('rx', '3');
+    outerStroke.setAttribute('fill', 'none');
+    outerStroke.setAttribute('stroke', '#94a3b8');
+    outerStroke.setAttribute('stroke-width', '0.9');
+    outerStroke.setAttribute('pointer-events', 'none');
+    sysGroup.appendChild(outerStroke);
+
+    layer.appendChild(sysGroup);
+
+    renderedSystems.push({
+      svg: sys.svg,
+      measureNumbers: new Set(sys.measures.map((m) => m.measureNumber)),
+      measures: sys.measures,
+      rollTopY,
+      rollBottomY,
+      gridLeftX,
+      systemRightX,
+      playheadLine: playhead,
+    });
+  }
+
+  // Sync SVG height tightly to the final system's Piano Roll (expanding if clipped,
+  // or trimming excess blank OSMD bottom margin so single-row views don't scroll unnecessarily)
+  for (const [svg, neededBottom] of maxNeededBottomBySvg.entries()) {
+    const vbAttr = svg.getAttribute('viewBox');
+    const hAttr = svg.getAttribute('height');
+    if (!vbAttr || !hAttr) continue;
+    const parts = vbAttr.trim().split(/[\s,]+/).map(Number);
+    const oldH = parseFloat(hAttr);
+    if (parts.length !== 4 || !Number.isFinite(oldH) || parts[3] <= 0) continue;
+    const [vx, vy, vw, vh] = parts;
+    if (neededBottom > vh || vh > neededBottom + 6) {
+      svg.setAttribute('data-clavier-orig-vb', vbAttr);
+      svg.setAttribute('data-clavier-orig-h', hAttr);
+      const scaleY = oldH / vh;
+      const newVh = Math.ceil(neededBottom);
+      const newH = Math.ceil(newVh * scaleY);
+      svg.setAttribute('viewBox', `${vx} ${vy} ${vw} ${newVh}`);
+      svg.setAttribute('height', String(newH));
+    }
+  }
+
+  // Apply current accuracy marks & live pressed keys immediately
+  updatePianoRollMarks(container, noteMarks);
+  updatePianoRollPressedKeys(container, pressedMidis);
+
+  return renderedSystems;
+}
+
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   xmlText,
   startMeasure,
   endMeasure,
   focusLoopOnly,
   showScoreFingerings,
+  showAutoFingering,
   showChordHints,
+  showPianoRoll,
+  scoreNotes,
+  scoreMeasures,
+  colorMode,
+  pressedMidis,
   chordSpans,
   highlightedPattern,
   handFilter,
@@ -1416,6 +2314,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   const isReadyRef = useRef(false);
   const cursorStepsRef = useRef<Array<{ measure: number; beat: number }>>([]);
   const clickableTargetsRef = useRef<ClickableNoteTarget[]>([]);
+  const pianoRollSystemsRef = useRef<RenderedPianoRollSystem[]>([]);
   const currentStepIdxRef = useRef<number>(-1);
   const lastScrolledSystemRef = useRef<number | null>(null);
   const onSeekRef = useRef(onSeekToPosition);
@@ -1434,6 +2333,22 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   keyFifthsRef.current = keyFifths;
   const showChordHintsRef = useRef(showChordHints);
   showChordHintsRef.current = showChordHints;
+  const showPianoRollRef = useRef(showPianoRoll);
+  showPianoRollRef.current = showPianoRoll;
+  const scoreNotesRef = useRef(scoreNotes);
+  scoreNotesRef.current = scoreNotes;
+  const scoreMeasuresRef = useRef(scoreMeasures);
+  scoreMeasuresRef.current = scoreMeasures;
+  const colorModeRef = useRef(colorMode);
+  colorModeRef.current = colorMode;
+  const showAutoFingeringRef = useRef(showAutoFingering);
+  showAutoFingeringRef.current = showAutoFingering;
+  const pressedMidisRef = useRef(pressedMidis);
+  pressedMidisRef.current = pressedMidis;
+  const cursorMeasureRef = useRef(cursorMeasureNumber);
+  cursorMeasureRef.current = cursorMeasureNumber;
+  const cursorBeatRef = useRef(cursorBeatInMeasure);
+  cursorBeatRef.current = cursorBeatInMeasure;
   const chordSpansRef = useRef(chordSpans);
   chordSpansRef.current = chordSpans;
   const highlightedPatternRef = useRef(highlightedPattern);
@@ -1446,6 +2361,39 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   endMeasureRef.current = endMeasure;
   const [renderError, setRenderError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [stageHeightPx, setStageHeightPx] = useState<number>(440);
+  const stageHeightPxRef = useRef(stageHeightPx);
+  stageHeightPxRef.current = stageHeightPx;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+
+  // Observe `.sheet-stage` height when Piano Roll is active so each row's Piano Roll
+  // expands dynamically to fill the space between the sheet row and the keyboard below.
+  useEffect(() => {
+    if (!showPianoRoll) return;
+    const stageEl = containerRef.current?.closest('.sheet-stage') as HTMLElement | null;
+    if (!stageEl) return;
+
+    const measureNow = () => {
+      const h = Math.round(stageEl.clientHeight);
+      if (h > 140) {
+        setStageHeightPx((prev) => (Math.abs(h - prev) >= 18 ? h : prev));
+      }
+    };
+    measureNow();
+
+    let timer: number | null = null;
+    const ro = new ResizeObserver(() => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(measureNow, 160);
+    });
+    ro.observe(stageEl);
+
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, [showPianoRoll]);
 
   // Load and render score when xmlText, zoom, or focus range changes
   useEffect(() => {
@@ -1458,6 +2406,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     isReadyRef.current = false;
     cursorStepsRef.current = [];
     clickableTargetsRef.current = [];
+    pianoRollSystemsRef.current = [];
     currentStepIdxRef.current = -1;
     lastScrolledSystemRef.current = null;
 
@@ -1507,13 +2456,35 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
         osmd.EngravingRules.FingeringPaddingY = -0.1;
         // Leave clean headroom above systems so tempo headings + arched chord hints never crowd the staff above
         osmd.EngravingRules.PageTopMargin = Math.max(osmd.EngravingRules.PageTopMargin, 5.8);
-        osmd.EngravingRules.MinSkyBottomDistBetweenSystems = Math.max(
-          osmd.EngravingRules.MinSkyBottomDistBetweenSystems,
-          5.0,
-        );
+        if (showPianoRoll) {
+          const liveStageEl = container.closest('.sheet-stage') as HTMLElement | null;
+          const measuredStageH =
+            liveStageEl && liveStageEl.clientHeight > 140
+              ? liveStageEl.clientHeight
+              : stageHeightPxRef.current;
+          const targetRollSvg = computeTargetPianoRollHeightSvg(measuredStageH, zoom, handFilter);
+          const rollUnits = targetRollSvg / 10;
+          osmd.EngravingRules.MinSkyBottomDistBetweenSystems = Math.max(
+            osmd.EngravingRules.MinSkyBottomDistBetweenSystems,
+            rollUnits + 5.2,
+          );
+          osmd.EngravingRules.MinimumDistanceBetweenSystems = Math.max(
+            osmd.EngravingRules.MinimumDistanceBetweenSystems,
+            rollUnits + 7.0,
+          );
+          osmd.EngravingRules.PageBottomMargin = Math.max(
+            osmd.EngravingRules.PageBottomMargin,
+            rollUnits + 1.8,
+          );
+        } else {
+          osmd.EngravingRules.MinSkyBottomDistBetweenSystems = Math.max(
+            osmd.EngravingRules.MinSkyBottomDistBetweenSystems,
+            5.0,
+          );
+        }
         osmd.zoom = zoom;
 
-        // Preserve hand coloring, text de-overlap, chord arches & note feedback across autoResize re-renders
+        // Preserve hand coloring, text de-overlap, chord arches, piano roll & note feedback across autoResize re-renders
         const baseRender = osmd.render.bind(osmd);
         osmd.render = () => {
           baseRender();
@@ -1521,22 +2492,21 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
             colorizeSheetFingerings(osmd, handFilter);
           }
           resolveOsmdTextOverlaps(container);
+          const visRange = focusLoopOnlyRef.current
+            ? { start: startMeasureRef.current, end: endMeasureRef.current }
+            : null;
           applyChordHintsOverlay(
             osmd,
             container,
             chordSpansRef.current,
             showChordHintsRef.current,
-            focusLoopOnlyRef.current
-              ? { start: startMeasureRef.current, end: endMeasureRef.current }
-              : null,
+            visRange,
           );
           applyPatternHighlightOverlay(
             osmd,
             container,
             highlightedPatternRef.current,
-            focusLoopOnlyRef.current
-              ? { start: startMeasureRef.current, end: endMeasureRef.current }
-              : null,
+            visRange,
           );
           applyNoteFeedbackOverlay(
             osmd,
@@ -1546,12 +2516,27 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
             handFilter,
             keyFifthsRef.current,
           );
-          clickableTargetsRef.current = collectClickableNoteTargets(
+          pianoRollSystemsRef.current = applyPianoRollOverlay(
             osmd,
-            focusLoopOnlyRef.current
-              ? { start: startMeasureRef.current, end: endMeasureRef.current }
-              : null,
+            container,
+            showPianoRollRef.current,
+            scoreNotesRef.current,
+            scoreMeasuresRef.current,
+            colorModeRef.current,
+            showAutoFingeringRef.current,
+            noteMarksRef.current,
+            pressedMidisRef.current,
+            zoomRef.current,
+            stageHeightPxRef.current,
+            visRange,
           );
+          updatePianoRollPlayhead(
+            pianoRollSystemsRef.current,
+            cursorMeasureRef.current,
+            cursorBeatRef.current,
+            indexMeasuresByNumber(scoreMeasuresRef.current),
+          );
+          clickableTargetsRef.current = collectClickableNoteTargets(osmd, visRange);
         };
 
         osmd.render();
@@ -1598,6 +2583,8 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     xmlText,
     zoom,
     showScoreFingerings,
+    showPianoRoll,
+    showPianoRoll ? stageHeightPx : 0,
     handFilter,
     focusLoopOnly,
     focusLoopOnly ? startMeasure : 0,
@@ -1663,23 +2650,112 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     const cursorTopInScroll = scrollParent.scrollTop + cursorTopRel;
     const systemBucket = Math.round(cursorTopInScroll / 32);
 
-    const idealTopMargin = Math.max(20, Math.min(68, parentRect.height * 0.16));
-    const isClippedTop = cursorTopRel < 14;
-    const isTooLow = cursorBottomRel > parentRect.height * 0.68;
     const switchedSystem =
       lastScrolledSystemRef.current !== null && systemBucket !== lastScrolledSystemRef.current;
 
-    if (isClippedTop || isTooLow || (switchedSystem && cursorTopRel > parentRect.height * 0.34)) {
-      const targetTop = Math.max(0, cursorTopInScroll - idealTopMargin);
-      scrollParent.scrollTo({
-        top: targetTop,
-        behavior: 'smooth',
-      });
-      lastScrolledSystemRef.current = systemBucket;
-    } else if (lastScrolledSystemRef.current === null) {
-      lastScrolledSystemRef.current = systemBucket;
+    if (showPianoRoll) {
+      // Single-row study framing: keep the active grand staff right near the top of `.sheet-stage`
+      // so its full-height Piano Roll fills the space down to the keyboard section cleanly.
+      const idealTopMargin = showChordHintsRef.current ? 40 : 22;
+      const activeRollSys = pianoRollSystemsRef.current.find((s) =>
+        s.measureNumbers.has(cursorMeasureNumber),
+      );
+      let rollClippedBottom = false;
+      if (activeRollSys) {
+        const svgRect = activeRollSys.svg.getBoundingClientRect();
+        const vbH = activeRollSys.svg.viewBox?.baseVal?.height;
+        if (vbH && vbH > 0 && svgRect.height > 0) {
+          const scaleY = svgRect.height / vbH;
+          const rollBottomRel = svgRect.top + activeRollSys.rollBottomY * scaleY - parentRect.top;
+          rollClippedBottom = rollBottomRel > parentRect.height - 2;
+        }
+      }
+      const isClippedTop = cursorTopRel < 10;
+      const misalignedInitial =
+        lastScrolledSystemRef.current === null && Math.abs(cursorTopRel - idealTopMargin) > 24;
+
+      if (switchedSystem || isClippedTop || rollClippedBottom || misalignedInitial) {
+        const targetTop = Math.max(0, cursorTopInScroll - idealTopMargin);
+        scrollParent.scrollTo({
+          top: targetTop,
+          behavior: misalignedInitial ? 'auto' : 'smooth',
+        });
+        lastScrolledSystemRef.current = systemBucket;
+      } else if (lastScrolledSystemRef.current === null) {
+        lastScrolledSystemRef.current = systemBucket;
+      }
+    } else {
+      const idealTopMargin = Math.max(20, Math.min(68, parentRect.height * 0.16));
+      const isClippedTop = cursorTopRel < 14;
+      const isTooLow = cursorBottomRel > parentRect.height * 0.68;
+
+      if (isClippedTop || isTooLow || (switchedSystem && cursorTopRel > parentRect.height * 0.34)) {
+        const targetTop = Math.max(0, cursorTopInScroll - idealTopMargin);
+        scrollParent.scrollTo({
+          top: targetTop,
+          behavior: 'smooth',
+        });
+        lastScrolledSystemRef.current = systemBucket;
+      } else if (lastScrolledSystemRef.current === null) {
+        lastScrolledSystemRef.current = systemBucket;
+      }
     }
-  }, [cursorMeasureNumber, cursorBeatInMeasure, loading]);
+  }, [cursorMeasureNumber, cursorBeatInMeasure, showPianoRoll, loading]);
+
+  // Synchronize Piano Roll playhead line smoothly with the active measure/beat
+  useEffect(() => {
+    if (!showPianoRoll || !isReadyRef.current) return;
+    updatePianoRollPlayhead(
+      pianoRollSystemsRef.current,
+      cursorMeasureNumber,
+      cursorBeatInMeasure,
+      indexMeasuresByNumber(scoreMeasures),
+    );
+  }, [showPianoRoll, cursorMeasureNumber, cursorBeatInMeasure, scoreMeasures, loading]);
+
+  // Rebuild Piano Roll SVG overlay when active voices/notes, color mode, or fingering toggle change
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (!osmd || !isReadyRef.current) return;
+    pianoRollSystemsRef.current = applyPianoRollOverlay(
+      osmd,
+      containerRef.current,
+      showPianoRoll,
+      scoreNotes,
+      scoreMeasures,
+      colorMode,
+      showAutoFingering,
+      noteMarksRef.current,
+      pressedMidisRef.current,
+      zoom,
+      stageHeightPx,
+      focusLoopOnly ? { start: startMeasure, end: endMeasure } : null,
+    );
+    updatePianoRollPlayhead(
+      pianoRollSystemsRef.current,
+      cursorMeasureRef.current,
+      cursorBeatRef.current,
+      indexMeasuresByNumber(scoreMeasures),
+    );
+  }, [
+    showPianoRoll,
+    scoreNotes,
+    scoreMeasures,
+    colorMode,
+    showAutoFingering,
+    zoom,
+    stageHeightPx,
+    focusLoopOnly,
+    startMeasure,
+    endMeasure,
+    loading,
+  ]);
+
+  // Highlight live pressed MIDI keys on each system's vertical mini keyboard
+  useEffect(() => {
+    if (!showPianoRoll || !isReadyRef.current) return;
+    updatePianoRollPressedKeys(containerRef.current, pressedMidis);
+  }, [showPianoRoll, pressedMidis, loading]);
 
   // Apply arched harmonic chord hints without re-engraving OSMD
   useEffect(() => {
@@ -1718,7 +2794,10 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       handFilter,
       keyFifths,
     );
-  }, [noteMarks, phantomNotes, handFilter, keyFifths, loading]);
+    if (showPianoRoll) {
+      updatePianoRollMarks(containerRef.current, noteMarks);
+    }
+  }, [noteMarks, phantomNotes, handFilter, keyFifths, showPianoRoll, loading]);
 
   // Close chord info popover when piece/chord visibility changes or Escape is pressed
   useEffect(() => {
@@ -1798,10 +2877,13 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
     const inSvg = targets.filter((t) => t.svg === svg);
     if (inSvg.length === 0) return;
 
-    // Match the system vertical band containing the click (with generous margin above/below grand staff)
-    const inBand = inSvg.filter(
-      (t) => svgPt.y >= t.topY - 36 && svgPt.y <= t.bottomY + 36,
+    // Match either a Piano Roll strip click OR the grand-staff vertical band containing the click
+    const matchedRollSys = pianoRollSystemsRef.current.find(
+      (sys) => sys.svg === svg && svgPt.y >= sys.rollTopY - 4 && svgPt.y <= sys.rollBottomY + 4,
     );
+    const inBand = matchedRollSys
+      ? inSvg.filter((t) => matchedRollSys.measureNumbers.has(t.measureNumber))
+      : inSvg.filter((t) => svgPt.y >= t.topY - 36 && svgPt.y <= t.bottomY + 36);
     const candidates = inBand.length > 0 ? inBand : inSvg;
 
     let best: ClickableNoteTarget | null = null;

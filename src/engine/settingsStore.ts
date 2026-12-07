@@ -30,6 +30,7 @@ export interface UserSettings {
   showAutoFingering: boolean;
   showScoreFingerings: boolean;
   showChordHints: boolean;
+  showPianoRoll: boolean;
   zoom: number;
   selectedStarterId: string;
 }
@@ -62,6 +63,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   showAutoFingering: true,
   showScoreFingerings: true,
   showChordHints: true,
+  showPianoRoll: false,
   zoom: 0.95,
   selectedStarterId: 'starter_ode_to_joy',
 };
@@ -192,6 +194,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.showChordHints === 'boolean'
           ? parsed.showChordHints
           : DEFAULT_USER_SETTINGS.showChordHints,
+      showPianoRoll:
+        typeof parsed.showPianoRoll === 'boolean'
+          ? parsed.showPianoRoll
+          : DEFAULT_USER_SETTINGS.showPianoRoll,
       zoom:
         typeof parsed.zoom === 'number' && parsed.zoom >= 0.6 && parsed.zoom <= 1.5
           ? parsed.zoom
