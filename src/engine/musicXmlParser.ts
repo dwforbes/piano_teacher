@@ -1342,9 +1342,25 @@ export function resolveMultiVoiceStemDirections(
   return result;
 }
 
+/** Converts a natural diatonic index (octave * 7 + stepIndex) into MusicXML step & octave */
+function diatonicToStepOctave(diatonic: number): { step: string; octave: number } {
+  const STEPS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+  const octave = Math.floor(diatonic / 7);
+  const step = STEPS[((diatonic % 7) + 7) % 7];
+  return { step, octave };
+}
+
+function midiToApproxDiatonic(midi: number): number {
+  const PC_TO_STEP = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
+  const octave = Math.floor(midi / 12) - 1;
+  const pc = ((midi % 12) + 12) % 12;
+  return octave * 7 + PC_TO_STEP[pc];
+}
+
 /**
- * Injects pitch-aware `<stem>up</stem>` / `<stem>down</stem>` tags on multi-voice staves
- * whose MusicXML lacks `<stem>` tags, preventing opposite-voice stem collisions.
+ * Injects pitch-aware `<stem>up</stem>` / `<stem>down</stem>` tags and clean `<display-step>` /
+ * `<display-octave>` rest anchors on multi-voice staves lacking explicit positioning, preventing
+ * opposite-voice stem collisions and rests drifting far below the bass clef (e.g. Prelude in C).
  */
 function normalizeMultiVoiceStems(doc: Document): void {
   const BEAMABLE_TYPES = new Set(['eighth', '16th', '32nd', '64th', '128th']);
@@ -1353,12 +1369,16 @@ function normalizeMultiVoiceStems(doc: Document): void {
   for (const part of parts) {
     const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
     let divisions = 1;
+    const clefByStaff = new Map<string, 'G' | 'F'>([
+      ['1', 'G'],
+      ['2', 'F'],
+    ]);
 
     for (const mEl of measures) {
       let cursorDivs = 0;
       let lastNonChordStartDivs = 0;
 
-      // Collect vertical chord/note entries grouped by staff
+      // Collect vertical chord/note entries and unpositioned rests grouped by staff
       interface XmlNoteSlot {
         id: number;
         voice: string;
@@ -1371,7 +1391,15 @@ function normalizeMultiVoiceStems(doc: Document): void {
         isWhole: boolean;
       }
 
+      interface XmlRestSlot {
+        voice: string;
+        startBeat: number;
+        endBeat: number;
+        restEl: Element;
+      }
+
       const byStaff = new Map<string, XmlNoteSlot[]>();
+      const restsByStaff = new Map<string, XmlRestSlot[]>();
       const lastSlotByStaffVoice = new Map<string, XmlNoteSlot>();
       let nextId = 1;
 
@@ -1381,6 +1409,13 @@ function normalizeMultiVoiceStems(doc: Document): void {
           if (divText) {
             const d = parseFloat(divText);
             if (Number.isFinite(d) && d > 0) divisions = d;
+          }
+          for (const clefEl of Array.from(child.children).filter((c) => c.tagName === 'clef')) {
+            const st = clefEl.getAttribute('number') ?? '1';
+            const sign = (getDirectChildText(clefEl, 'sign') ?? '').trim().toUpperCase();
+            if (sign === 'F' || sign === 'G') {
+              clefByStaff.set(st, sign);
+            }
           }
         } else if (child.tagName === 'backup') {
           const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
@@ -1393,14 +1428,38 @@ function normalizeMultiVoiceStems(doc: Document): void {
         } else if (child.tagName === 'note') {
           if (getDirectChild(child, 'grace')) continue;
           const isChord = Boolean(getDirectChild(child, 'chord'));
-          const isRest = Boolean(getDirectChild(child, 'rest'));
+          const restEl = getDirectChild(child, 'rest');
           const durDivs = parseFloat(getDirectChildText(child, 'duration') ?? '0');
           const startDivs = isChord ? lastNonChordStartDivs : cursorDivs;
           if (!isChord) {
             lastNonChordStartDivs = cursorDivs;
             cursorDivs += durDivs;
           }
-          if (isRest) continue;
+
+          const staff = getDirectChildText(child, 'staff') ?? '1';
+          const voice = getDirectChildText(child, 'voice') ?? '1';
+          const startBeat = startDivs / divisions;
+          const durBeats = Math.max(0.0625, durDivs / divisions);
+
+          if (restEl) {
+            // Track non-whole-measure rests lacking explicit display-step/octave
+            const isMeasureRest = restEl.getAttribute('measure') === 'yes';
+            const hasDisplay = Boolean(
+              getDirectChild(restEl, 'display-step') && getDirectChild(restEl, 'display-octave'),
+            );
+            if (!isMeasureRest && !hasDisplay) {
+              const rArr = restsByStaff.get(staff);
+              const rSlot: XmlRestSlot = {
+                voice,
+                startBeat,
+                endBeat: startBeat + durBeats,
+                restEl,
+              };
+              if (rArr) rArr.push(rSlot);
+              else restsByStaff.set(staff, [rSlot]);
+            }
+            continue;
+          }
 
           const pitchEl = getDirectChild(child, 'pitch');
           if (!pitchEl) continue;
@@ -1410,12 +1469,8 @@ function normalizeMultiVoiceStems(doc: Document): void {
           const octave = parseInt(getDirectChildText(pitchEl, 'octave') ?? '4', 10);
           const midi = pitchToMidi(step, alter, octave);
 
-          const staff = getDirectChildText(child, 'staff') ?? '1';
-          const voice = getDirectChildText(child, 'voice') ?? '1';
           const noteType = (getDirectChildText(child, 'type') ?? '').trim().toLowerCase();
           const hasExplicitStem = Boolean(getDirectChild(child, 'stem'));
-          const startBeat = startDivs / divisions;
-          const durBeats = Math.max(0.0625, durDivs / divisions);
           const isWhole = noteType === 'whole' || noteType === 'breve';
           const isBeamable = BEAMABLE_TYPES.has(noteType) || (!noteType && durBeats < 0.95);
 
@@ -1448,7 +1503,7 @@ function normalizeMultiVoiceStems(doc: Document): void {
         }
       }
 
-      for (const staffSlots of byStaff.values()) {
+      for (const [staff, staffSlots] of byStaff) {
         const solverInput: VoiceStemSlot[] = staffSlots.map((s) => ({
           id: s.id,
           voice: s.voice,
@@ -1460,7 +1515,6 @@ function normalizeMultiVoiceStems(doc: Document): void {
         }));
 
         const stemMap = resolveMultiVoiceStemDirections(solverInput);
-        if (stemMap.size === 0) continue;
 
         for (const s of staffSlots) {
           if (s.isWhole || s.hasExplicitStem) continue;
@@ -1479,6 +1533,273 @@ function normalizeMultiVoiceStems(doc: Document): void {
               null;
             if (anchor) noteEl.insertBefore(stemEl, anchor);
             else noteEl.appendChild(stemEl);
+          }
+        }
+
+        // Position unanchored multi-voice rests cleanly on their voice's own register side
+        // (prevents OSMD from pushing an upper voice's 16th rest far below a low bass note)
+        const staffRests = restsByStaff.get(staff);
+        const distinctVoices = new Set(staffSlots.map((s) => s.voice));
+        if (staffRests && staffRests.length > 0 && distinctVoices.size >= 2) {
+          const clef = clefByStaff.get(staff) ?? (staff === '2' ? 'F' : 'G');
+          // Compute each voice's average pitch on this staff in this measure
+          const voiceAvgMidi = new Map<string, number>();
+          for (const v of distinctVoices) {
+            const vSlots = staffSlots.filter((s) => s.voice === v);
+            const sum = vSlots.reduce(
+              (acc, s) => acc + s.midis.reduce((a, b) => a + b, 0) / s.midis.length,
+              0,
+            );
+            voiceAvgMidi.set(v, sum / Math.max(1, vSlots.length));
+          }
+
+          const EPS = 1e-4;
+          for (const rSlot of staffRests) {
+            const myAvg = voiceAvgMidi.get(rSlot.voice);
+            if (myAvg === undefined) continue;
+
+            // Find overlapping notes in other voices on the same staff
+            const overlapping = staffSlots.filter(
+              (s) =>
+                s.voice !== rSlot.voice &&
+                s.startBeat < rSlot.endBeat - EPS &&
+                s.endBeat > rSlot.startBeat + EPS,
+            );
+            if (overlapping.length === 0) continue;
+
+            const otherAvg =
+              overlapping.reduce(
+                (acc, s) => acc + s.midis.reduce((a, b) => a + b, 0) / s.midis.length,
+                0,
+              ) / overlapping.length;
+            const isUpperVoice = myAvg >= otherAvg;
+
+            const otherMaxDiatonic = Math.max(
+              ...overlapping.flatMap((s) => s.midis.map(midiToApproxDiatonic)),
+            );
+            const otherMinDiatonic = Math.min(
+              ...overlapping.flatMap((s) => s.midis.map(midiToApproxDiatonic)),
+            );
+
+            // Guarantee >= 5 diatonic steps clearance so tall 16th/8th rest glyphs never overlap
+            // the simultaneous notehead, picking whichever side stays cleanly inside the staff!
+            const staffMid = clef === 'F' ? 22 : 34; // D3 (bass) or B4 (treble)
+            const aboveD = Math.max(staffMid + 2, otherMaxDiatonic + 5);
+            const belowD = Math.min(staffMid - 2, otherMinDiatonic - 5);
+            const aboveDist = Math.abs(aboveD - staffMid);
+            const belowDist = Math.abs(belowD - staffMid);
+
+            let targetDiatonic: number;
+            if (aboveDist < belowDist) {
+              targetDiatonic = aboveD;
+            } else if (belowDist < aboveDist) {
+              targetDiatonic = belowD;
+            } else {
+              targetDiatonic = isUpperVoice ? aboveD : belowD;
+            }
+
+            const { step, octave } = diatonicToStepOctave(targetDiatonic);
+            const dsEl = doc.createElement('display-step');
+            dsEl.textContent = step;
+            const doEl = doc.createElement('display-octave');
+            doEl.textContent = String(octave);
+            rSlot.restEl.appendChild(dsEl);
+            rSlot.restEl.appendChild(doEl);
+          }
+        }
+      }
+    }
+  }
+}
+
+const BEAM_LEVEL_BY_TYPE: Record<string, number> = {
+  eighth: 1,
+  '16th': 2,
+  '32nd': 3,
+  '64th': 4,
+  '128th': 5,
+};
+
+export interface BeamNoteInput {
+  id: number;
+  startBeat: number;
+  endBeat: number;
+  levels: number; // 0 if rest or quarter/half/whole (breaks beam); 1=8th, 2=16th, 3=32nd
+  stemDir?: string;
+}
+
+/**
+ * Computes standard MusicXML metrical beam tags (`begin`, `continue`, `end`, `forward hook`,
+ * `backward hook`) for a single voice's sequential note/rest stream within one measure.
+ */
+export function computeVoiceBeamTags(
+  items: BeamNoteInput[],
+  timeSigBeats: number,
+  timeSigBeatType: number,
+): Map<number, Array<{ number: number; value: string }>> {
+  const result = new Map<number, Array<{ number: number; value: string }>>();
+  if (items.length < 2) return result;
+
+  // Standard metrical beat grouping size (in quarter-note beats):
+  // - Compound meters (6/8, 9/8, 12/8) & 3/8: 1.5 quarter beats (dotted quarter)
+  // - Simple meters (4/4, 3/4, 2/4, 2/2): 1.0 quarter beat
+  const groupUnit =
+    timeSigBeatType === 8 && (timeSigBeats % 3 === 0 || timeSigBeats === 3) ? 1.5 : 1.0;
+
+  const groups: BeamNoteInput[][] = [];
+  let cur: BeamNoteInput[] = [];
+
+  const flush = () => {
+    if (cur.length >= 2) groups.push(cur);
+    cur = [];
+  };
+
+  for (const item of items) {
+    if (item.levels <= 0) {
+      flush();
+      continue;
+    }
+    if (cur.length > 0) {
+      const prev = cur[cur.length - 1];
+      const prevBucket = Math.floor((prev.startBeat + 1e-4) / groupUnit);
+      const curBucket = Math.floor((item.startBeat + 1e-4) / groupUnit);
+      const contiguous = Math.abs(item.startBeat - prev.endBeat) < 0.04;
+      const stemConflict = Boolean(prev.stemDir && item.stemDir && prev.stemDir !== item.stemDir);
+      if (prevBucket !== curBucket || !contiguous || stemConflict) {
+        flush();
+      }
+    }
+    cur.push(item);
+  }
+  flush();
+
+  for (const grp of groups) {
+    const maxLvl = Math.max(...grp.map((g) => g.levels));
+    for (let i = 0; i < grp.length; i++) {
+      const tags: Array<{ number: number; value: string }> = [];
+      for (let lvl = 1; lvl <= maxLvl; lvl++) {
+        if (grp[i].levels < lvl) continue;
+        const hasPrev = i > 0 && grp[i - 1].levels >= lvl;
+        const hasNext = i + 1 < grp.length && grp[i + 1].levels >= lvl;
+        let value: string;
+        if (hasPrev && hasNext) value = 'continue';
+        else if (!hasPrev && hasNext) value = 'begin';
+        else if (hasPrev && !hasNext) value = 'end';
+        else value = i === 0 ? 'forward hook' : 'backward hook';
+        tags.push({ number: lvl, value });
+      }
+      if (tags.length > 0) {
+        result.set(grp[i].id, tags);
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Adds textbook metrical `<beam>` tags per voice/staff on any measure lacking explicit MusicXML
+ * beams (e.g. Prelude in C Major's 2 + 4 sixteenth beaming, Moonlight Sonata's triplet-3 beaming,
+ * and Bach fugues), while preserving all existing explicit `<beam>` tags untouched.
+ */
+function ensureMetricalBeams(doc: Document): void {
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part'));
+
+  for (const part of parts) {
+    const measures = Array.from(part.children).filter((c) => c.tagName === 'measure');
+    let divisions = 1;
+    let timeSigBeats = 4;
+    let timeSigBeatType = 4;
+
+    for (const mEl of measures) {
+      let cursorDivs = 0;
+      let lastNonChordStartDivs = 0;
+
+      interface XmlBeamItem extends BeamNoteInput {
+        noteEl: Element;
+      }
+      const byStaffVoice = new Map<string, XmlBeamItem[]>();
+      const voiceHasExistingBeams = new Set<string>();
+      let nextId = 1;
+
+      for (const child of Array.from(mEl.children)) {
+        if (child.tagName === 'attributes') {
+          const divText = getDirectChildText(child, 'divisions');
+          if (divText) {
+            const d = parseFloat(divText);
+            if (Number.isFinite(d) && d > 0) divisions = d;
+          }
+          const timeEl = getDirectChild(child, 'time');
+          if (timeEl) {
+            const b = parseInt(getDirectChildText(timeEl, 'beats') ?? '', 10);
+            const bt = parseInt(getDirectChildText(timeEl, 'beat-type') ?? '', 10);
+            if (Number.isFinite(b) && b > 0) timeSigBeats = b;
+            if (Number.isFinite(bt) && bt > 0) timeSigBeatType = bt;
+          }
+        } else if (child.tagName === 'backup') {
+          const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          cursorDivs = Math.max(0, cursorDivs - dur);
+          lastNonChordStartDivs = cursorDivs;
+        } else if (child.tagName === 'forward') {
+          const dur = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          cursorDivs += dur;
+          lastNonChordStartDivs = cursorDivs;
+        } else if (child.tagName === 'note') {
+          if (getDirectChild(child, 'grace')) continue;
+          const isChord = Boolean(getDirectChild(child, 'chord'));
+          const isRest = Boolean(getDirectChild(child, 'rest'));
+          const durDivs = parseFloat(getDirectChildText(child, 'duration') ?? '0');
+          const startDivs = isChord ? lastNonChordStartDivs : cursorDivs;
+          if (!isChord) {
+            lastNonChordStartDivs = cursorDivs;
+            cursorDivs += durDivs;
+          }
+
+          const staff = getDirectChildText(child, 'staff') ?? '1';
+          const voice = getDirectChildText(child, 'voice') ?? '1';
+          const svKey = `${staff}:${voice}`;
+          if (getDirectChild(child, 'beam')) {
+            voiceHasExistingBeams.add(svKey);
+          }
+
+          // Only anchor notes (not <chord/> secondary heads) participate in MusicXML beaming
+          if (isChord) continue;
+
+          const noteType = (getDirectChildText(child, 'type') ?? '').trim().toLowerCase();
+          const startBeat = startDivs / divisions;
+          const durBeats = Math.max(0.0625, durDivs / divisions);
+          const levels = isRest ? 0 : (BEAM_LEVEL_BY_TYPE[noteType] ?? 0);
+          const stemDir = (getDirectChildText(child, 'stem') ?? '').trim().toLowerCase() || undefined;
+
+          const item: XmlBeamItem = {
+            id: nextId++,
+            startBeat,
+            endBeat: startBeat + durBeats,
+            levels,
+            stemDir,
+            noteEl: child,
+          };
+          const arr = byStaffVoice.get(svKey);
+          if (arr) arr.push(item);
+          else byStaffVoice.set(svKey, [item]);
+        }
+      }
+
+      for (const [svKey, items] of byStaffVoice) {
+        if (voiceHasExistingBeams.has(svKey)) continue;
+        const beamMap = computeVoiceBeamTags(items, timeSigBeats, timeSigBeatType);
+        if (beamMap.size === 0) continue;
+
+        for (const item of items) {
+          const tags = beamMap.get(item.id);
+          if (!tags) continue;
+          const anchor = getDirectChild(item.noteEl, 'notations') ?? null;
+          for (const t of tags) {
+            const beamEl = doc.createElement('beam');
+            beamEl.setAttribute('number', String(t.number));
+            beamEl.textContent = t.value;
+            if (anchor) item.noteEl.insertBefore(beamEl, anchor);
+            else item.noteEl.appendChild(beamEl);
           }
         }
       }
@@ -1610,6 +1931,9 @@ export function buildSheetXmlWithFingerings(
 
   // Assign pitch-aware stem directions on multi-voice staves lacking explicit <stem> tags
   normalizeMultiVoiceStems(doc);
+
+  // Add standard metrical <beam> groups (e.g. 2+4 sixteenths in Prelude in C, triplets in Moonlight)
+  ensureMetricalBeams(doc);
 
   return new XMLSerializer().serializeToString(doc);
 }

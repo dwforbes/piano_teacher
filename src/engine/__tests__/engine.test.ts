@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildKeySignatureInfo,
+  computeVoiceBeamTags,
   getSustainedNotesAtBeat,
   midiToPitchName,
   pitchToMidi,
@@ -1003,5 +1004,51 @@ describe('historical temperaments & Baroque concert pitch', () => {
     // Beat 1-2: higher voice 1 stems UP, lower voice 2 stems DOWN
     expect(stems.get(5)).toBe('up');
     expect(stems.get(6)).toBe('down');
+  });
+
+  it('beams Prelude in C Major sixteenths in standard 2 + 4 metrical groups per half-bar and handles dotted-8th + 16th hooks', () => {
+    // Prelude in C RH bar 1: 8th rest [0..0.5], 2 sixteenths [0.5..1.0], 4 sixteenths [1.0..2.0],
+    // 8th rest [2.0..2.5], 2 sixteenths [2.5..3.0], 4 sixteenths [3.0..4.0]
+    const rhBar = [
+      { id: 1, startBeat: 0.0, endBeat: 0.5, levels: 0 }, // rest
+      { id: 2, startBeat: 0.5, endBeat: 0.75, levels: 2 },
+      { id: 3, startBeat: 0.75, endBeat: 1.0, levels: 2 },
+      { id: 4, startBeat: 1.0, endBeat: 1.25, levels: 2 },
+      { id: 5, startBeat: 1.25, endBeat: 1.5, levels: 2 },
+      { id: 6, startBeat: 1.5, endBeat: 1.75, levels: 2 },
+      { id: 7, startBeat: 1.75, endBeat: 2.0, levels: 2 },
+      { id: 8, startBeat: 2.0, endBeat: 2.5, levels: 0 }, // rest
+      { id: 9, startBeat: 2.5, endBeat: 2.75, levels: 2 },
+      { id: 10, startBeat: 2.75, endBeat: 3.0, levels: 2 },
+      { id: 11, startBeat: 3.0, endBeat: 3.25, levels: 2 },
+      { id: 12, startBeat: 3.25, endBeat: 3.5, levels: 2 },
+      { id: 13, startBeat: 3.5, endBeat: 3.75, levels: 2 },
+      { id: 14, startBeat: 3.75, endBeat: 4.0, levels: 2 },
+    ];
+    const beams = computeVoiceBeamTags(rhBar, 4, 4);
+
+    // Beat 1: 2 sixteenths beamed together
+    expect(beams.get(2)).toEqual([{ number: 1, value: 'begin' }, { number: 2, value: 'begin' }]);
+    expect(beams.get(3)).toEqual([{ number: 1, value: 'end' }, { number: 2, value: 'end' }]);
+    // Beat 2: 4 sixteenths beamed together
+    expect(beams.get(4)).toEqual([{ number: 1, value: 'begin' }, { number: 2, value: 'begin' }]);
+    expect(beams.get(5)).toEqual([{ number: 1, value: 'continue' }, { number: 2, value: 'continue' }]);
+    expect(beams.get(6)).toEqual([{ number: 1, value: 'continue' }, { number: 2, value: 'continue' }]);
+    expect(beams.get(7)).toEqual([{ number: 1, value: 'end' }, { number: 2, value: 'end' }]);
+    // Beat 3: 2 sixteenths beamed together
+    expect(beams.get(9)).toEqual([{ number: 1, value: 'begin' }, { number: 2, value: 'begin' }]);
+    expect(beams.get(10)).toEqual([{ number: 1, value: 'end' }, { number: 2, value: 'end' }]);
+
+    // Dotted 8th (level 1) + 16th (level 2) -> primary beam + backward hook on secondary beam
+    const dotted = computeVoiceBeamTags(
+      [
+        { id: 20, startBeat: 0, endBeat: 0.75, levels: 1 },
+        { id: 21, startBeat: 0.75, endBeat: 1.0, levels: 2 },
+      ],
+      4,
+      4,
+    );
+    expect(dotted.get(20)).toEqual([{ number: 1, value: 'begin' }]);
+    expect(dotted.get(21)).toEqual([{ number: 1, value: 'end' }, { number: 2, value: 'backward hook' }]);
   });
 });
