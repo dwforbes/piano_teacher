@@ -1358,6 +1358,80 @@ function midiToApproxDiatonic(midi: number): number {
 }
 
 /**
+ * Predicts the actual VexFlow staff line (1.0 = bottom line .. 5.0 = top line) where OSMD
+ * renders a MusicXML `<rest><display-step>/<display-octave>` glyph.
+ *
+ * OSMD's `VexFlowConverter` passes rest keys without setting `clef` on `StaveNote` and shifts
+ * bass/treble rest octaves such that bass rests <= F3 render 1 full line lower than nominal
+ * (and treble rests <= F5 render 2 full lines lower, >= G5 render 1 full line lower).
+ */
+export function predictOsmdRestLine(clef: 'G' | 'F', displayDiatonic: number): number {
+  if (clef === 'F') {
+    const nominal = 1.0 + (displayDiatonic - 18) * 0.5; // G2 (18) = line 1.0
+    return displayDiatonic <= 24 ? nominal - 1.0 : nominal;
+  }
+  const nominal = 1.0 + (displayDiatonic - 30) * 0.5; // E4 (30) = line 1.0
+  return displayDiatonic <= 38 ? nominal - 2.0 : nominal - 1.0;
+}
+
+/**
+ * Chooses a `<display-step>` / `<display-octave>` for an unpositioned multi-voice rest that
+ * accounts for OSMD's actual rest-line offset and the tall downward tail of 16th/8th rests
+ * (~1.75 staff lines below the anchor line, ~0.85 lines above), guaranteeing zero overlap
+ * with simultaneous notes while staying as close to the staff interior as possible.
+ */
+export function chooseMultiVoiceRestDisplayPitch(
+  clef: 'G' | 'F',
+  otherMinDiatonic: number,
+  otherMaxDiatonic: number,
+  isUpperVoice: boolean,
+): { step: string; octave: number; predictedLine: number } {
+  const baseDiatonic = clef === 'F' ? 18 : 30; // G2 (bass line 1) or E4 (treble line 1)
+  const otherMinLine = 1.0 + (otherMinDiatonic - baseDiatonic) * 0.5;
+  const otherMaxLine = 1.0 + (otherMaxDiatonic - baseDiatonic) * 0.5;
+
+  // Required anchor lines for >= 0.6 staff lines (~6px) clear margin past notehead [L-0.55..L+0.55]:
+  // - Above note: rest bottom (L - 1.75) >= otherMaxLine + 1.15  =>  L >= otherMaxLine + 2.9
+  // - Below note: rest top    (L + 0.85) <= otherMinLine - 1.15  =>  L <= otherMinLine - 2.0
+  const minAboveLine = otherMaxLine + 2.9;
+  const maxBelowLine = otherMinLine - 2.0;
+
+  // Search candidate display diatonic values around the staff to find the cleanest non-overlapping
+  // above-note and below-note anchors (using OSMD's exact empirical rendered rest line!)
+  let bestAbove: { d: number; line: number; dist: number } | null = null;
+  let bestBelow: { d: number; line: number; dist: number } | null = null;
+
+  for (let d = baseDiatonic - 8; d <= baseDiatonic + 18; d++) {
+    const line = predictOsmdRestLine(clef, d);
+    const dist = Math.abs(line - 3.0);
+    if (line >= minAboveLine - 1e-6) {
+      if (!bestAbove || dist < bestAbove.dist - 1e-6) {
+        bestAbove = { d, line, dist };
+      }
+    }
+    if (line <= maxBelowLine + 1e-6) {
+      if (!bestBelow || dist < bestBelow.dist - 1e-6) {
+        bestBelow = { d, line, dist };
+      }
+    }
+  }
+
+  let chosen = bestAbove ?? bestBelow ?? { d: baseDiatonic + 4, line: 3.0, dist: 0 };
+  if (bestAbove && bestBelow) {
+    if (bestAbove.dist < bestBelow.dist - 0.1) {
+      chosen = bestAbove;
+    } else if (bestBelow.dist < bestAbove.dist - 0.1) {
+      chosen = bestBelow;
+    } else {
+      chosen = isUpperVoice ? bestAbove : bestBelow;
+    }
+  }
+
+  const { step, octave } = diatonicToStepOctave(chosen.d);
+  return { step, octave, predictedLine: chosen.line };
+}
+
+/**
  * Injects pitch-aware `<stem>up</stem>` / `<stem>down</stem>` tags and clean `<display-step>` /
  * `<display-octave>` rest anchors on multi-voice staves lacking explicit positioning, preventing
  * opposite-voice stem collisions and rests drifting far below the bass clef (e.g. Prelude in C).
@@ -1581,24 +1655,12 @@ function normalizeMultiVoiceStems(doc: Document): void {
               ...overlapping.flatMap((s) => s.midis.map(midiToApproxDiatonic)),
             );
 
-            // Guarantee >= 5 diatonic steps clearance so tall 16th/8th rest glyphs never overlap
-            // the simultaneous notehead, picking whichever side stays cleanly inside the staff!
-            const staffMid = clef === 'F' ? 22 : 34; // D3 (bass) or B4 (treble)
-            const aboveD = Math.max(staffMid + 2, otherMaxDiatonic + 5);
-            const belowD = Math.min(staffMid - 2, otherMinDiatonic - 5);
-            const aboveDist = Math.abs(aboveD - staffMid);
-            const belowDist = Math.abs(belowD - staffMid);
-
-            let targetDiatonic: number;
-            if (aboveDist < belowDist) {
-              targetDiatonic = aboveD;
-            } else if (belowDist < aboveDist) {
-              targetDiatonic = belowD;
-            } else {
-              targetDiatonic = isUpperVoice ? aboveD : belowD;
-            }
-
-            const { step, octave } = diatonicToStepOctave(targetDiatonic);
+            const { step, octave } = chooseMultiVoiceRestDisplayPitch(
+              clef,
+              otherMinDiatonic,
+              otherMaxDiatonic,
+              isUpperVoice,
+            );
             const dsEl = doc.createElement('display-step');
             dsEl.textContent = step;
             const doEl = doc.createElement('display-octave');

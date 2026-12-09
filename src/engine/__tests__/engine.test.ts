@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildKeySignatureInfo,
+  chooseMultiVoiceRestDisplayPitch,
   computeVoiceBeamTags,
   getSustainedNotesAtBeat,
   midiToPitchName,
@@ -21,6 +22,7 @@ import {
 import { analyzeScoreStructure } from '../structureAnalyzer';
 import { TEMPERAMENT_OPTIONS, getMidiDetuneCents } from '../temperament';
 import { bakeSeamlessLoopChannelData, isExcludedVcslSample } from '../audioEngine';
+import { classifyNoteDurationGlyph } from '../../components/PianoKeyboard';
 import {
   getDefaultAlesisQx61Bindings,
   isNoteBoundToAction,
@@ -1097,6 +1099,26 @@ describe('historical temperaments & Baroque concert pitch', () => {
     expect(dotted.get(20)).toEqual([{ number: 1, value: 'begin' }]);
     expect(dotted.get(21)).toEqual([{ number: 1, value: 'end' }, { number: 2, value: 'backward hook' }]);
   });
+
+  it('positions Prelude in C bass multi-voice 16th rests with full clearance above G2 (mm.25-31) and inside the staff for C4 (m.1)', () => {
+    // BWV 846 m.25-31: G2 (diatonic 18, line 1.0) + upper voice 16th rest -> must clear G2 by >= 2.9 staff lines!
+    const m25 = chooseMultiVoiceRestDisplayPitch('F', 18, 18, true);
+    expect(m25.step).toBe('G');
+    expect(m25.octave).toBe(3);
+    expect(m25.predictedLine).toBeGreaterThanOrEqual(4.0);
+
+    // BWV 846 m.1: C4 (diatonic 28, line 6.0) -> rest sits cleanly inside the middle of the bass staff (line 3.0)
+    const m1 = chooseMultiVoiceRestDisplayPitch('F', 28, 28, true);
+    expect(m1.predictedLine).toBeCloseTo(3.0, 2);
+
+    // BWV 846 m.19: C3 (diatonic 21, line 2.5) -> clears C3 with >= 2.9 lines above (line 5.5)
+    const m19 = chooseMultiVoiceRestDisplayPitch('F', 21, 21, true);
+    expect(m19.predictedLine).toBeGreaterThanOrEqual(5.4);
+
+    // Treble clef E4 (diatonic 30, line 1.0) -> clears E4 cleanly in the upper treble staff
+    const treb = chooseMultiVoiceRestDisplayPitch('G', 30, 30, true);
+    expect(treb.predictedLine).toBeGreaterThanOrEqual(4.0);
+  });
 });
 
 describe('pianoRollLayout (horizontal notehead correlation & system clipping)', () => {
@@ -1339,5 +1361,35 @@ describe('pianoRollLayout (horizontal notehead correlation & system clipping)', 
     expect(layouts[0].semitoneCount).toBeGreaterThanOrEqual(39);
     expect(layouts[0].minMidi).toBeLessThanOrEqual(47);
     expect(layouts[0].maxMidi).toBeGreaterThanOrEqual(85);
+  });
+
+  it('classifies Prelude in C tied dotted-quarter + 16th (1.75 beats) as a double-dotted quarter note', () => {
+    // Prelude in C LH voice 2: 16th (0.25) tied to dotted quarter (1.5) = 1.75 beats -> double-dotted quarter!
+    expect(classifyNoteDurationGlyph(0.25, 1.75)).toEqual({
+      kind: 'quarter',
+      dots: 2,
+      triplet: false,
+      tied: true,
+    });
+    expect(classifyNoteDurationGlyph(4, 4)).toEqual({
+      kind: 'whole',
+      dots: 0,
+      triplet: false,
+      tied: false,
+    });
+    expect(classifyNoteDurationGlyph(2, 3.5)).toEqual({
+      kind: 'half',
+      dots: 2,
+      triplet: false,
+      tied: true,
+    });
+    // Compound non-standard tie (e.g. half tied to eighth = 2.5 beats) uses compact fraction, never clipped decimal
+    expect(classifyNoteDurationGlyph(2, 2.5)).toEqual({
+      kind: 'half',
+      dots: 0,
+      triplet: false,
+      tied: true,
+      compoundBeatsLabel: '2½',
+    });
   });
 });

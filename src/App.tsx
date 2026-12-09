@@ -2876,19 +2876,19 @@ export function App() {
           </button>
           <button
             type="button"
-            className={`chip ${handFilter === 'RH' ? 'chip-rh' : ''}`}
-            onClick={() => selectHandFilter('RH')}
-            title="Right Hand only — removes Left Hand from the sheet music and playback"
-          >
-            RH Only
-          </button>
-          <button
-            type="button"
             className={`chip ${handFilter === 'LH' ? 'chip-lh' : ''}`}
             onClick={() => selectHandFilter('LH')}
             title="Left Hand only — removes Right Hand from the sheet music and playback"
           >
-            LH Only
+            <span className="hand-swatch hand-swatch-lh">LH</span> Only
+          </button>
+          <button
+            type="button"
+            className={`chip ${handFilter === 'RH' ? 'chip-rh' : ''}`}
+            onClick={() => selectHandFilter('RH')}
+            title="Right Hand only — removes Left Hand from the sheet music and playback"
+          >
+            <span className="hand-swatch hand-swatch-rh">RH</span> Only
           </button>
 
           <span className="divider" />
@@ -2957,10 +2957,10 @@ export function App() {
             className="mini-select"
             value={colorMode}
             onChange={(e) => setColorMode(e.target.value as ColorMode)}
-            title="Color keyboard hints by Voice (great for Ricercar a 6) or by Hand (RH/LH)"
+            title="Color keyboard hints by Hand (LH violet / RH blue) or by Voice (great for Ricercar a 6)"
           >
+            <option value="hand">Color: LH / RH</option>
             <option value="voice">Color: Voice</option>
-            <option value="hand">Color: RH / LH</option>
           </select>
 
           <select
@@ -3396,7 +3396,18 @@ export function App() {
         </div>
 
         <div className="keyboard-stage-header">
-          <div className="muted small">{keyRange.label}</div>
+          <div className="keyboard-legend-group">
+            <span className="muted small">{keyRange.label}</span>
+            <span
+              className="hand-color-legend"
+              title="Hand color legend (Left Hand = violet, Right Hand = sky blue)"
+            >
+              <span className="hand-swatch hand-swatch-lh">LH</span>
+              <span className="muted small">Left</span>
+              <span className="hand-swatch hand-swatch-rh">RH</span>
+              <span className="muted small">Right</span>
+            </span>
+          </div>
           <div className="muted small">
             Shortcuts: <code>Space</code> Play/Stop · <code>L</code> Loop · <code>R</code> Restart · <code>[ ]</code> Shift Bars · <code>1/2/3</code> Mode
           </div>

@@ -38,6 +38,279 @@ function isBlackKey(midi: number): boolean {
   return BLACK_KEY_OFFSETS.has(((midi % 12) + 12) % 12);
 }
 
+export type NoteGlyphKind =
+  | 'whole'
+  | 'half'
+  | 'quarter'
+  | 'eighth'
+  | 'sixteenth'
+  | 'thirtysecond';
+
+export interface NoteDurationGlyphSpec {
+  kind: NoteGlyphKind;
+  /** Number of augmentation dots (0, 1 = dotted, 2 = double-dotted e.g. 1.75 / 3.5 / 0.875 beats) */
+  dots: 0 | 1 | 2;
+  triplet: boolean;
+  tied: boolean;
+  /** Compact beat count shown only for compound tied durations that don't match a single note value */
+  compoundBeatsLabel?: string;
+}
+
+const STANDARD_GLYPHS: Array<{
+  beats: number;
+  kind: NoteGlyphKind;
+  dots: 0 | 1 | 2;
+  triplet: boolean;
+}> = [
+  { beats: 7.0, kind: 'whole', dots: 2, triplet: false },
+  { beats: 6.0, kind: 'whole', dots: 1, triplet: false },
+  { beats: 4.0, kind: 'whole', dots: 0, triplet: false },
+  { beats: 3.5, kind: 'half', dots: 2, triplet: false },
+  { beats: 3.0, kind: 'half', dots: 1, triplet: false },
+  { beats: 2.0, kind: 'half', dots: 0, triplet: false },
+  { beats: 1.75, kind: 'quarter', dots: 2, triplet: false },
+  { beats: 1.5, kind: 'quarter', dots: 1, triplet: false },
+  { beats: 1.0, kind: 'quarter', dots: 0, triplet: false },
+  { beats: 0.875, kind: 'eighth', dots: 2, triplet: false },
+  { beats: 0.75, kind: 'eighth', dots: 1, triplet: false },
+  { beats: 2 / 3, kind: 'quarter', dots: 0, triplet: true },
+  { beats: 0.5, kind: 'eighth', dots: 0, triplet: false },
+  { beats: 0.375, kind: 'sixteenth', dots: 1, triplet: false },
+  { beats: 1 / 3, kind: 'eighth', dots: 0, triplet: true },
+  { beats: 0.25, kind: 'sixteenth', dots: 0, triplet: false },
+  { beats: 1 / 6, kind: 'sixteenth', dots: 0, triplet: true },
+  { beats: 0.125, kind: 'thirtysecond', dots: 0, triplet: false },
+];
+
+function formatCompactBeats(beats: number): string {
+  const q = Math.round(beats * 4);
+  const whole = Math.floor(q / 4);
+  const rem = q % 4;
+  if (rem === 0) return String(whole);
+  const frac = rem === 1 ? '¼' : rem === 2 ? '½' : '¾';
+  return whole > 0 ? `${whole}${frac}` : frac;
+}
+
+/**
+ * Classifies a note's sounding duration (including tied continuations) into a crisp
+ * musical note duration glyph (whole, half, quarter, 8th, 16th, 32nd, single/double-dotted,
+ * triplet, or compound tied).
+ */
+export function classifyNoteDurationGlyph(
+  durationBeats: number,
+  soundingDurationBeats: number,
+): NoteDurationGlyphSpec {
+  const dur = Math.max(0.06, soundingDurationBeats || durationBeats || 1);
+  const tied = soundingDurationBeats > durationBeats + 0.05;
+
+  for (const cand of STANDARD_GLYPHS) {
+    const tol = Math.max(0.02, cand.beats * 0.04);
+    if (Math.abs(dur - cand.beats) <= tol) {
+      return {
+        kind: cand.kind,
+        dots: cand.dots,
+        triplet: cand.triplet,
+        tied,
+      };
+    }
+  }
+
+  // Compound tied/irregular duration (e.g. 5 beats = whole+quarter, 2.5 beats = half+8th, 8 beats = 2 wholes)
+  const baseKind: NoteGlyphKind =
+    dur >= 4.0
+      ? 'whole'
+      : dur >= 2.0
+        ? 'half'
+        : dur >= 1.0
+          ? 'quarter'
+          : dur >= 0.5
+            ? 'eighth'
+            : 'sixteenth';
+
+  return {
+    kind: baseKind,
+    dots: 0,
+    triplet: false,
+    tied: true,
+    compoundBeatsLabel: formatCompactBeats(dur),
+  };
+}
+
+/**
+ * Crisp vector SVG musical note duration icon (whole, half, quarter, 8th, 16th, 32nd,
+ * with optional augmentation dot, triplet '3', and tie arc) rendered directly above
+ * the finger badge on active piano keys.
+ */
+const NoteDurationGlyph: React.FC<{
+  cx: number;
+  bottomY: number;
+  spec: NoteDurationGlyphSpec;
+  color: string;
+  scale?: number;
+  opacity?: number;
+}> = ({ cx, bottomY, spec, color, scale = 1, opacity = 1 }) => {
+  const isWhole = spec.kind === 'whole';
+  const isHollow = isWhole || spec.kind === 'half';
+  const flagCount =
+    spec.kind === 'eighth'
+      ? 1
+      : spec.kind === 'sixteenth'
+        ? 2
+        : spec.kind === 'thirtysecond'
+          ? 3
+          : 0;
+
+  // Center visually around (0, 0) where head sits at y = -4, stem rises to y = -17
+  const headX = isWhole
+    ? spec.dots === 2
+      ? -3.4
+      : spec.dots === 1 || spec.compoundBeatsLabel
+        ? -2.8
+        : 0
+    : spec.dots === 2 || spec.compoundBeatsLabel
+      ? -3.4
+      : flagCount > 0
+        ? -2.2
+        : spec.dots === 1
+          ? -1.8
+          : -0.8;
+  const headY = spec.tied ? -5.2 : -4.2;
+  const stemX = headX + 3.4;
+  const stemTopY = headY - 12.2;
+
+  return (
+    <g
+      transform={`translate(${cx.toFixed(1)}, ${bottomY.toFixed(1)}) scale(${scale})`}
+      opacity={opacity}
+      pointerEvents="none"
+    >
+      {/* Notehead */}
+      {isWhole ? (
+        <g transform={`translate(${headX}, ${headY})`}>
+          <ellipse
+            cx={0}
+            cy={0}
+            rx={4.6}
+            ry={3.2}
+            fill="none"
+            stroke={color}
+            strokeWidth={1.65}
+          />
+          <ellipse
+            cx={0}
+            cy={0}
+            rx={2.2}
+            ry={1.9}
+            transform="rotate(-24)"
+            fill="none"
+            stroke={color}
+            strokeWidth={0.7}
+            opacity={0.45}
+          />
+        </g>
+      ) : (
+        <ellipse
+          cx={headX}
+          cy={headY}
+          rx={3.7}
+          ry={2.65}
+          transform={`rotate(-22 ${headX} ${headY})`}
+          fill={isHollow ? 'none' : color}
+          stroke={color}
+          strokeWidth={isHollow ? 1.55 : 0.6}
+        />
+      )}
+
+      {/* Stem (half, quarter, 8th, 16th, 32nd) */}
+      {!isWhole && (
+        <line
+          x1={stemX}
+          y1={headY - 0.6}
+          x2={stemX}
+          y2={stemTopY}
+          stroke={color}
+          strokeWidth={1.35}
+          strokeLinecap="round"
+        />
+      )}
+
+      {/* Curved flags (1 = 8th, 2 = 16th, 3 = 32nd) */}
+      {Array.from({ length: flagCount }, (_, idx) => {
+        const fy = stemTopY + idx * 3.2;
+        return (
+          <path
+            key={idx}
+            d={`M ${stemX} ${fy} C ${stemX + 3.4} ${fy + 1.0}, ${stemX + 5.2} ${fy + 3.4}, ${stemX + 3.8} ${fy + 6.0}`}
+            fill="none"
+            stroke={color}
+            strokeWidth={1.35}
+            strokeLinecap="round"
+          />
+        );
+      })}
+
+      {/* Augmentation dot(s): 1 = dotted, 2 = double-dotted (e.g. 1.75 beats = dotted quarter + 16th) */}
+      {spec.dots >= 1 && (
+        <circle
+          cx={isWhole ? headX + 6.8 : headX + 5.9}
+          cy={headY - 0.3}
+          r={spec.dots === 2 ? 1.2 : 1.35}
+          fill={color}
+        />
+      )}
+      {spec.dots === 2 && (
+        <circle
+          cx={isWhole ? headX + 10.0 : headX + 9.1}
+          cy={headY - 0.3}
+          r={1.2}
+          fill={color}
+        />
+      )}
+
+      {/* Triplet '3' marker */}
+      {spec.triplet && (
+        <text
+          x={headX - 3.6}
+          y={stemTopY + 4.5}
+          textAnchor="middle"
+          fontSize="6.8"
+          fontWeight="800"
+          fontFamily="system-ui, -apple-system, sans-serif"
+          fill={color}
+        >
+          3
+        </text>
+      )}
+
+      {/* Subtle curved tie arc underneath when sustained via a tie */}
+      {spec.tied && (
+        <path
+          d={`M ${headX - 3.4} ${headY + 3.6} Q ${headX + 1.0} ${headY + 6.4} ${headX + 5.4} ${headY + 3.6}`}
+          fill="none"
+          stroke={color}
+          strokeWidth={1.15}
+          strokeLinecap="round"
+        />
+      )}
+
+      {/* Compact beat count for compound tied notes (e.g. 5, 8, 2½) */}
+      {spec.compoundBeatsLabel && (
+        <text
+          x={isWhole ? headX + 6.4 : stemX + 2.4}
+          y={isWhole ? headY + 2.2 : headY + 1.0}
+          textAnchor="start"
+          fontSize="6.4"
+          fontWeight="800"
+          fontFamily="system-ui, -apple-system, sans-serif"
+          fill={color}
+        >
+          {spec.compoundBeatsLabel}
+        </text>
+      )}
+    </g>
+  );
+};
+
 function getNoteColor(note: NoteEvent, colorMode: ColorMode): string {
   if (colorMode === 'hand') {
     return HAND_COLORS[note.hand];
@@ -357,25 +630,27 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
                 const lookFinger =
                   st.lookahead.fingering ?? (showAutoFingering ? st.lookahead.autoFingering : undefined);
                 const isRepeat = Boolean(st.expected);
+                // Lift repeated-key lookahead marker slightly when the expected duration glyph sits below it
+                const lookCy = isRepeat ? WHITE_H - 52 : WHITE_H - 36;
                 if (lookFinger) {
                   return (
                     <g opacity={effectiveHintAlpha}>
                       <circle
                         cx={k.x + k.w / 2}
-                        cy={WHITE_H - 36}
-                        r={8.2}
+                        cy={lookCy}
+                        r={isRepeat ? 7.2 : 8.2}
                         fill={isRepeat ? '#ffffff' : lookColor}
-                        fillOpacity={isRepeat ? 0.88 : 0.22}
+                        fillOpacity={isRepeat ? 0.9 : 0.22}
                         stroke={lookColor}
                         strokeOpacity={isRepeat ? 0.95 : 0.68}
-                        strokeWidth={isRepeat ? 1.6 : 1.25}
+                        strokeWidth={isRepeat ? 1.5 : 1.25}
                       />
                       <text
                         x={k.x + k.w / 2}
-                        y={WHITE_H - 35.5}
+                        y={lookCy + 0.5}
                         textAnchor="middle"
                         dominantBaseline="central"
-                        fontSize="9.5"
+                        fontSize={isRepeat ? '8.5' : '9.5'}
                         fontWeight="700"
                         fill="#0f172a"
                         fillOpacity={isRepeat ? 0.95 : 0.82}
@@ -388,7 +663,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
                 return (
                   <circle
                     cx={k.x + k.w / 2}
-                    cy={WHITE_H - 34}
+                    cy={isRepeat ? WHITE_H - 50 : WHITE_H - 34}
                     r={4.2}
                     fill={isRepeat ? '#ffffff' : lookColor}
                     fillOpacity={(isRepeat ? 0.9 : 0.5) * effectiveHintAlpha}
@@ -397,6 +672,21 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
                   />
                 );
               })()}
+
+              {/* Musical note duration glyph directly above the finger square on active keys */}
+              {st.expected && !st.isWrong && effectiveHintAlpha > 0.02 && (
+                <NoteDurationGlyph
+                  cx={k.x + k.w / 2}
+                  bottomY={WHITE_H - 25}
+                  spec={classifyNoteDurationGlyph(
+                    st.expected.durationBeats,
+                    st.expected.soundingDurationBeats,
+                  )}
+                  color="#0f172a"
+                  scale={0.96}
+                  opacity={Math.min(1, effectiveHintAlpha * 0.95)}
+                />
+              )}
 
               {/* Middle C dot */}
               {isMiddleC && (
@@ -606,25 +896,26 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
                 const lookFinger =
                   st.lookahead.fingering ?? (showAutoFingering ? st.lookahead.autoFingering : undefined);
                 const isRepeat = Boolean(st.expected);
+                const lookCy = isRepeat ? BLACK_H - 46 : BLACK_H - 28;
                 if (lookFinger) {
                   return (
                     <g opacity={effectiveHintAlpha}>
                       <circle
                         cx={k.x + k.w / 2}
-                        cy={BLACK_H - 28}
-                        r={6.6}
+                        cy={lookCy}
+                        r={isRepeat ? 5.8 : 6.6}
                         fill={isRepeat ? '#0f172a' : lookColor}
-                        fillOpacity={isRepeat ? 0.85 : 0.28}
+                        fillOpacity={isRepeat ? 0.88 : 0.28}
                         stroke={lookColor}
                         strokeOpacity={isRepeat ? 0.98 : 0.78}
-                        strokeWidth={isRepeat ? 1.4 : 1.15}
+                        strokeWidth={isRepeat ? 1.3 : 1.15}
                       />
                       <text
                         x={k.x + k.w / 2}
-                        y={BLACK_H - 27.5}
+                        y={lookCy + 0.5}
                         textAnchor="middle"
                         dominantBaseline="central"
-                        fontSize="8.5"
+                        fontSize={isRepeat ? '7.8' : '8.5'}
                         fontWeight="700"
                         fill="#f8fafc"
                         fillOpacity={0.95}
@@ -637,7 +928,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
                 return (
                   <circle
                     cx={k.x + k.w / 2}
-                    cy={BLACK_H - 27}
+                    cy={isRepeat ? BLACK_H - 45 : BLACK_H - 27}
                     r={3.5}
                     fill={isRepeat ? '#0f172a' : lookColor}
                     fillOpacity={(isRepeat ? 0.9 : 0.65) * effectiveHintAlpha}
@@ -646,6 +937,21 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
                   />
                 );
               })()}
+
+              {/* Musical note duration glyph directly above the finger square on active black keys */}
+              {st.expected && !st.isWrong && effectiveHintAlpha > 0.02 && (
+                <NoteDurationGlyph
+                  cx={k.x + k.w / 2}
+                  bottomY={BLACK_H - 21}
+                  spec={classifyNoteDurationGlyph(
+                    st.expected.durationBeats,
+                    st.expected.soundingDurationBeats,
+                  )}
+                  color={st.isPressed || st.isCorrect ? '#0f172a' : '#f8fafc'}
+                  scale={0.82}
+                  opacity={Math.min(1, effectiveHintAlpha * 0.95)}
+                />
+              )}
 
               {/* Key-signature default accidental marker near top of black key (e.g. ♭ or ♯) */}
               {keyAlteredPitchClasses.has(((k.midi % 12) + 12) % 12) && (
