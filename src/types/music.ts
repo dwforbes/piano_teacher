@@ -243,12 +243,12 @@ export const KEY_RANGES: Record<'61' | '76' | '88', KeyRangeConfig> = {
 };
 
 export const VOICE_COLORS = [
-  '#38bdf8', // Voice 1 (Soprano) - Sky
-  '#a78bfa', // Voice 2 (Alto) - Violet
-  '#34d399', // Voice 3 (Tenor 1) - Emerald
-  '#fbbf24', // Voice 4 (Tenor 2) - Amber
-  '#fb7185', // Voice 5 (Baritone) - Rose
-  '#f97316', // Voice 6 (Bass) - Orange
+  '#a78bfa', // Voice 1 - Violet (matches left-to-right LH/RH color order)
+  '#38bdf8', // Voice 2 - Sky
+  '#34d399', // Voice 3 - Emerald
+  '#fbbf24', // Voice 4 - Amber
+  '#fb7185', // Voice 5 - Rose
+  '#f97316', // Voice 6 - Orange
   '#2dd4bf', // Voice 7 - Teal
   '#e879f9', // Voice 8 - Fuchsia
 ];

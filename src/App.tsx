@@ -2622,6 +2622,20 @@ export function App() {
     });
   };
 
+  // Toggle Left Hand or Right Hand on the unified [ LH | RH ] split pill.
+  // Deselecting one switches to the other; deselecting the last remaining hand re-enables both!
+  const toggleHandSide = (side: Hand) => {
+    const nextLh = side === 'LH' ? !activeHands.LH : activeHands.LH;
+    const nextRh = side === 'RH' ? !activeHands.RH : activeHands.RH;
+    if (!nextLh && !nextRh) {
+      selectHandFilter('both');
+    } else if (nextLh && nextRh) {
+      selectHandFilter('both');
+    } else {
+      selectHandFilter(nextLh ? 'LH' : 'RH');
+    }
+  };
+
   // Toggle individual voice isolation (within visible hand(s))
   const visibleVoices = useMemo(
     () => score.voices.filter((v) => activeHands[v.hand]),
@@ -3692,62 +3706,111 @@ export function App() {
           <span className="ctrl-label">
             <HandIcon size={13} /> Hands:
           </span>
-          <button
-            type="button"
-            className={`chip ${handFilter === 'both' ? 'active' : ''}`}
-            onClick={() => selectHandFilter('both')}
-            title="Show and play both Right Hand & Left Hand staves"
-          >
-            Both
-          </button>
-          <button
-            type="button"
-            className={`chip ${handFilter === 'LH' ? 'chip-lh' : ''}`}
-            onClick={() => selectHandFilter('LH')}
-            title="Left Hand only — removes Right Hand from the sheet music and playback"
-          >
-            <span className="hand-swatch hand-swatch-lh">LH</span>
-          </button>
-          <button
-            type="button"
-            className={`chip ${handFilter === 'RH' ? 'chip-rh' : ''}`}
-            onClick={() => selectHandFilter('RH')}
-            title="Right Hand only — removes Left Hand from the sheet music and playback"
-          >
-            <span className="hand-swatch hand-swatch-rh">RH</span>
-          </button>
+          <div className="hands-split-pill" role="group" aria-label="Active hands filter">
+            <button
+              type="button"
+              className={`hand-half hand-half-lh ${activeHands.LH ? 'is-on' : ''}`}
+              onClick={() => toggleHandSide('LH')}
+              aria-pressed={activeHands.LH}
+              title={
+                handFilter === 'both'
+                  ? 'Left Hand ON — click to disable LH (Right Hand only)'
+                  : handFilter === 'LH'
+                    ? 'Left Hand only — click to re-enable both hands'
+                    : 'Left Hand OFF — click to enable both hands'
+              }
+            >
+              LH
+            </button>
+            <button
+              type="button"
+              className={`hand-half hand-half-rh ${activeHands.RH ? 'is-on' : ''}`}
+              onClick={() => toggleHandSide('RH')}
+              aria-pressed={activeHands.RH}
+              title={
+                handFilter === 'both'
+                  ? 'Right Hand ON — click to disable RH (Left Hand only)'
+                  : handFilter === 'RH'
+                    ? 'Right Hand only — click to re-enable both hands'
+                    : 'Right Hand OFF — click to enable both hands'
+              }
+            >
+              RH
+            </button>
+          </div>
 
           <span className="divider" />
 
-          <span className="ctrl-label" title="Click a voice to toggle; double-click any voice to solo it">
-            <Layers size={13} /> Voices:
-          </span>
-          {visibleVoices.map((v) => {
-            const active = activeVoiceKeys.has(v.voiceKey);
+          {(() => {
+            const enabledCount = visibleVoices.filter((v) => activeVoiceKeys.has(v.voiceKey)).length;
+            const isFiltered = enabledCount < visibleVoices.length;
             return (
-              <button
-                key={v.voiceKey}
-                type="button"
-                className={`chip voice-chip ${active ? 'active' : ''}`}
-                style={
-                  active
-                    ? { borderColor: v.color, backgroundColor: `${v.color}22`, color: v.color }
-                    : undefined
-                }
-                onClick={() => toggleVoice(v.voiceKey)}
-                onDoubleClick={() => soloVoice(v.voiceKey)}
-                title={`${v.label} (${v.hand}, ${v.noteCount} notes). Click to toggle, double-click to solo.`}
+              <ToolbarPopover
+                variant="chip"
+                align="left"
+                icon={<Layers size={12} />}
+                label="Voices"
+                active={isFiltered}
+                badges={isFiltered ? [`${enabledCount}/${visibleVoices.length}`] : []}
+                menuTitle="Isolate or solo individual polyphonic voices (great for fugues & counterpoint)"
               >
-                <span className="voice-dot" style={{ background: v.color }} />
-                V{v.voiceIndex}
-              </button>
+                <div className="tb-menu-header-row">
+                  <span className="tb-menu-header">Polyphonic Voices</span>
+                  {isFiltered && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost tb-voices-all-btn"
+                      onClick={enableAllVoices}
+                    >
+                      Enable All
+                    </button>
+                  )}
+                </div>
+                {visibleVoices.map((v) => {
+                  const active = activeVoiceKeys.has(v.voiceKey);
+                  return (
+                    <div
+                      key={v.voiceKey}
+                      className={`tb-voice-row ${active ? 'is-checked' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="tb-voice-main"
+                        onClick={() => toggleVoice(v.voiceKey)}
+                        title={`Toggle ${v.label} (${v.hand}, ${v.noteCount} notes)`}
+                      >
+                        <span className="voice-dot" style={{ background: v.color }} />
+                        <span className="tb-toggle-text">
+                          <span className="tb-toggle-label">
+                            V{v.voiceIndex} · {v.label}
+                          </span>
+                          <span className="tb-toggle-desc">
+                            {v.hand} · {v.noteCount} notes
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="tb-solo-btn"
+                        onClick={() => soloVoice(v.voiceKey)}
+                        title={`Solo V${v.voiceIndex} only`}
+                      >
+                        Solo
+                      </button>
+                      <button
+                        type="button"
+                        className={`tb-switch ${active ? 'is-on' : ''}`}
+                        onClick={() => toggleVoice(v.voiceKey)}
+                        aria-label={`Toggle voice ${v.voiceIndex}`}
+                      >
+                        <span className="tb-switch-knob" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </ToolbarPopover>
             );
-          })}
-          {visibleVoices.some((v) => !activeVoiceKeys.has(v.voiceKey)) && (
-            <button type="button" className="chip" onClick={enableAllVoices}>
-              All
-            </button>
-          )}
+          })()}
         </div>
 
         {/* Hint Mode, Piano Roll & DAW Popovers for Score & Keyboard Display */}
