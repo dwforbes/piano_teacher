@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BarChart3,
+  Clock,
   Eye,
   EyeOff,
   Flame,
@@ -11,6 +12,7 @@ import {
   GraduationCap,
   Hand as HandIcon,
   Headphones,
+  Keyboard,
   Layers,
   Music,
   Pause,
@@ -139,6 +141,7 @@ import { FlashDrillsPanel } from './components/FlashDrillsPanel';
 import { VoiceLeadingPanel } from './components/VoiceLeadingPanel';
 import { HandIndependencePanel } from './components/HandIndependencePanel';
 import { DailySessionPanel } from './components/DailySessionPanel';
+import { ToolbarPopover, ToolbarToggleRow } from './components/ToolbarPopover';
 
 export function App() {
   // Load persisted studio settings once on boot
@@ -3021,7 +3024,7 @@ export function App() {
 
           <label className="btn btn-secondary upload-btn" title="Load any .musicxml, .xml, or .mxl score (e.g. full Ricercar a 6)">
             <Upload size={14} />
-            <span>Load MusicXML</span>
+            <span>Load XML</span>
             <input
               type="file"
               accept=".xml,.musicxml,.mxl"
@@ -3415,8 +3418,8 @@ export function App() {
             onClick={togglePlay}
             title="Play / Stop (Space)"
           >
-            {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-            <span>{isPlaying ? 'Stop' : loopRepeat ? 'Play Loop' : 'Play'}</span>
+            {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+            <span>{isPlaying ? 'Stop' : 'Play'}</span>
           </button>
 
           <button
@@ -3440,7 +3443,7 @@ export function App() {
             onClick={restartLoop}
             title="Restart from first bar (R)"
           >
-            <RotateCcw size={15} />
+            <RotateCcw size={14} />
           </button>
 
           <div className="segmented">
@@ -3466,21 +3469,21 @@ export function App() {
               onClick={() => setMode('listen')}
               title="Listen Mode (3): Preview loop playback with key guide"
             >
-              <Headphones size={13} /> Listen
+              <Headphones size={12} /> Listen
             </button>
           </div>
         </div>
 
         {/* Loop Measure Range */}
         <div className="control-group">
-          <span className="ctrl-label">Loop mm.</span>
+          <span className="ctrl-label">mm.</span>
           <button
             type="button"
             className="btn btn-icon"
             onClick={() => shiftLoop(-1)}
             title="Previous phrase ([)"
           >
-            <ArrowLeft size={14} />
+            <ArrowLeft size={13} />
           </button>
           <input
             type="number"
@@ -3514,7 +3517,7 @@ export function App() {
             onClick={() => shiftLoop(1)}
             title="Next phrase (])"
           >
-            <ArrowRight size={14} />
+            <ArrowRight size={13} />
           </button>
 
           <button
@@ -3523,14 +3526,15 @@ export function App() {
             onClick={() => setFocusLoopOnly((v) => !v)}
             title="Render only the looped measures large & centered, or show full score"
           >
-            {focusLoopOnly ? 'Focus Loop' : 'Full Score'}
+            {focusLoopOnly ? 'Focus' : 'Full'}
           </button>
         </div>
 
-        {/* Tempo & Auto-Ramp */}
+        {/* Tempo */}
         <div className="control-group">
-          <span className="ctrl-label">
-            Tempo <strong>{tempoPercent}%</strong> ({effectiveBpm} BPM)
+          <span className="ctrl-label tempo-readout" title={`${tempoPercent}% tempo (${effectiveBpm} BPM)`}>
+            <strong>{tempoPercent}%</strong>
+            <span className="muted">({effectiveBpm})</span>
           </span>
           <input
             type="range"
@@ -3539,122 +3543,145 @@ export function App() {
             step={5}
             value={tempoPercent}
             onChange={(e) => setTempoPercent(Number(e.target.value))}
-            className="slider"
+            className="slider tempo-slider"
+            aria-label="Tempo percentage"
           />
-          <button
-            type="button"
-            className={`btn btn-pill ${autoRampOn ? 'active' : ''}`}
-            onClick={() => setAutoRampOn((v) => !v)}
-            title={`Auto-increase tempo by +5% after ${streakTarget} passing rhythmic loops (≥90%)`}
-          >
-            <Flame size={13} /> Auto +5%
-          </button>
-          <button
-            type="button"
-            className={`btn btn-pill ${autoWeanHints ? 'active' : ''}`}
-            onClick={() => setAutoWeanHints((v) => !v)}
-            title="Auto-Wean Hints: automatically step keyboard hints down (Always → 55% Fade → Hesitation → Off) after passing loops"
-          >
-            Auto-Wean
-          </button>
         </div>
 
-        {/* Metronome / Count-in / Backing */}
+        {/* DAW Split-Buttons for Metronome & Practice Options */}
         <div className="control-group">
-          <button
-            type="button"
-            className={`btn btn-pill ${metronomeOn ? 'active' : ''}`}
-            onClick={() => setMetronomeOn((v) => !v)}
-          >
-            Metronome
-          </button>
-          <button
-            type="button"
-            className={`btn btn-pill ${metronomeSubdivide ? 'active' : ''}`}
-            onClick={() => setMetronomeSubdivide((v) => !v)}
-            title="Add soft off-beat '&' subdivision ticks between main beats during playback (slow count-ins automatically include '&' ticks)"
-          >
-            &amp; Ticks
-          </button>
-          <button
-            type="button"
-            className={`btn btn-pill ${metronomeDropout ? 'active' : ''}`}
-            onClick={() => {
-              setMetronomeDropout((v) => {
-                const next = !v;
-                if (next) setMetronomeOn(true);
-                return next;
-              });
-            }}
-            title="Drop-Out Metronome: plays 1 bar audible, 1 bar silent so you build rock-solid internal pulse"
-          >
-            Drop-Out
-          </button>
-          <button
-            type="button"
-            className={`btn btn-pill ${countInOn ? 'active' : ''}`}
-            onClick={() => setCountInOn((v) => !v)}
-          >
-            Count-in
-          </button>
           {mode === 'rhythm' && (
             <button
               type="button"
               className={`btn btn-pill ${rhythmTapOnly ? 'active' : ''}`}
               onClick={() => setRhythmTapOnly((v) => !v)}
-              title="Rhythm-Tap Mode: pitch-free rhythm training! Tap ANY key below Middle C for LH (low woodblock) and C4+ for RH (high woodblock) to master hand-independence timing first"
+              title="Rhythm-Tap Mode: pitch-free rhythm training! Tap ANY key below Middle C for LH (low woodblock) and C4+ for RH (high woodblock)"
             >
               Rhythm Tap
             </button>
           )}
-          {mode === 'wait' && (
-            <button
-              type="button"
-              className={`btn btn-pill ${waitPaced ? 'active' : ''}`}
-              onClick={() => setWaitPaced((v) => !v)}
-              title="Paced Beats: glide smoothly through each note's beat duration after playing it (still lets you play the next note early!). Turn off for instant snap."
-            >
-              {waitPaced ? 'Paced Beats' : 'Instant Step'}
-            </button>
-          )}
-          {mode !== 'listen' && (
-            <>
-              <button
-                type="button"
-                className={`btn btn-pill ${enforceSustainHold ? 'active' : ''}`}
-                onClick={() => setEnforceSustainHold((v) => !v)}
-                title="Hold Check: require sustained notes (whole/half/tied notes) to stay held by finger or sustain pedal while moving notes play against them"
-              >
-                Hold Check
-              </button>
-              <button
-                type="button"
-                className={`btn btn-pill ${trackTouch ? 'active' : ''}`}
-                onClick={() => setTrackTouch((v) => !v)}
-                title="Touch / Dynamics: show a live velocity meter (pp–ff) and score your touch evenness or dynamic contrast separately without affecting pass score"
-              >
-                Touch / Dyn
-              </button>
-            </>
-          )}
-          {score.tempoEvents.length > 1 && (
-            <button
-              type="button"
-              className={`btn btn-pill ${expressiveTempo ? 'active' : ''}`}
-              onClick={() => setExpressiveTempo((v) => !v)}
-              title="Follow mid-piece tempo markings (e.g. stretto, rit., a tempo) or lock to strict constant metronome"
-            >
-              {expressiveTempo ? 'Expressive Tempo' : 'Strict Tempo'}
-            </button>
-          )}
-          <button
-            type="button"
-            className={`btn btn-pill ${backingOn ? 'active' : ''}`}
-            onClick={() => setBackingOn((v) => !v)}
-            title="Play muted/inactive hands & voices as backing audio"
+
+          <ToolbarPopover
+            icon={<Clock size={13} />}
+            label="Metronome"
+            active={metronomeOn}
+            badges={[
+              ...(metronomeSubdivide ? ['&'] : []),
+              ...(metronomeDropout ? ['DO'] : []),
+              ...(countInOn ? ['CI'] : []),
+            ]}
+            onPrimaryClick={() => setMetronomeOn((v) => !v)}
+            primaryTitle="Toggle Metronome ON/OFF (click arrow for & Ticks, Drop-Out & Count-in)"
+            menuTitle="Metronome, subdivisions, Drop-Out & Count-in options"
           >
-            Backing Voices
-          </button>
+            <div className="tb-menu-header">Metronome &amp; Count-in</div>
+            <ToolbarToggleRow
+              label="Metronome Clicks"
+              description="Audible beat pulse during playback & Wait Mode"
+              checked={metronomeOn}
+              onChange={() => setMetronomeOn((v) => !v)}
+            />
+            <ToolbarToggleRow
+              label="& Subdivision Ticks"
+              badge="&"
+              description="Soft off-beat eighth-note ticks between main beats"
+              checked={metronomeSubdivide}
+              onChange={() => setMetronomeSubdivide((v) => !v)}
+            />
+            <ToolbarToggleRow
+              label="Drop-Out Metronome"
+              badge="DO"
+              description="Alternates 1 bar audible, 1 bar silent to build internal pulse"
+              checked={metronomeDropout}
+              onChange={() => {
+                setMetronomeDropout((v) => {
+                  const next = !v;
+                  if (next) setMetronomeOn(true);
+                  return next;
+                });
+              }}
+            />
+            <ToolbarToggleRow
+              label="Count-in Lead-in"
+              badge="CI"
+              description="Play 1–2 bars of count-in clicks before Rhythm passes"
+              checked={countInOn}
+              onChange={() => setCountInOn((v) => !v)}
+            />
+          </ToolbarPopover>
+
+          {(() => {
+            const practiceBadges: string[] = [];
+            if (autoRampOn) practiceBadges.push('+5%');
+            if (autoWeanHints) practiceBadges.push('Wean');
+            if (enforceSustainHold) practiceBadges.push('Hold');
+            if (trackTouch) practiceBadges.push('Dyn');
+            if (backingOn) practiceBadges.push('Back');
+            const compactBadges =
+              practiceBadges.length <= 2
+                ? practiceBadges
+                : [practiceBadges[0], `+${practiceBadges.length - 1}`];
+            return (
+              <ToolbarPopover
+                icon={<Sliders size={13} />}
+                label="Practice"
+                active={practiceBadges.length > 0}
+                badges={compactBadges}
+                menuTitle="Practice automation, hold check, touch dynamics & backing voices"
+              >
+                <div className="tb-menu-header">Practice &amp; Scoring Options</div>
+                <ToolbarToggleRow
+                  label="Auto +5% Tempo Ramp"
+                  badge="+5%"
+                  description={`Increase tempo +5% after ${streakTarget} passing rhythmic loops (≥90%)`}
+                  checked={autoRampOn}
+                  onChange={() => setAutoRampOn((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Auto-Wean Hints"
+                  badge="Wean"
+                  description="Step keyboard hints down (Always → 55% → Hesitation → Off) on passing loops"
+                  checked={autoWeanHints}
+                  onChange={() => setAutoWeanHints((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label={waitPaced ? 'Paced Beats (Wait Mode)' : 'Instant Step (Wait Mode)'}
+                  description="Glide smoothly through each note's beat duration in Wait Mode"
+                  checked={waitPaced}
+                  onChange={() => setWaitPaced((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Hold Check"
+                  badge="Hold"
+                  description="Require sustained/tied notes to remain held by finger or pedal"
+                  checked={enforceSustainHold}
+                  onChange={() => setEnforceSustainHold((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Touch / Dynamics Meter"
+                  badge="Dyn"
+                  description="Live pp–ff velocity meter & dynamic contrast evaluation"
+                  checked={trackTouch}
+                  onChange={() => setTrackTouch((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Backing Voices"
+                  badge="Back"
+                  description="Play muted voices softly as harmonic backing audio"
+                  checked={backingOn}
+                  onChange={() => setBackingOn((v) => !v)}
+                />
+                {score.tempoEvents.length > 1 && (
+                  <ToolbarToggleRow
+                    label="Expressive Score Tempo"
+                    description="Follow written rit./stretto/a tempo changes instead of strict BPM"
+                    checked={expressiveTempo}
+                    onChange={() => setExpressiveTempo((v) => !v)}
+                  />
+                )}
+              </ToolbarPopover>
+            );
+          })()}
         </div>
       </section>
 
@@ -3679,7 +3706,7 @@ export function App() {
             onClick={() => selectHandFilter('LH')}
             title="Left Hand only — removes Right Hand from the sheet music and playback"
           >
-            <span className="hand-swatch hand-swatch-lh">LH</span> Only
+            <span className="hand-swatch hand-swatch-lh">LH</span>
           </button>
           <button
             type="button"
@@ -3687,13 +3714,13 @@ export function App() {
             onClick={() => selectHandFilter('RH')}
             title="Right Hand only — removes Left Hand from the sheet music and playback"
           >
-            <span className="hand-swatch hand-swatch-rh">RH</span> Only
+            <span className="hand-swatch hand-swatch-rh">RH</span>
           </button>
 
           <span className="divider" />
 
-          <span className="ctrl-label">
-            <Layers size={13} /> Voices <span className="muted">(dbl-click solo)</span>:
+          <span className="ctrl-label" title="Click a voice to toggle; double-click any voice to solo it">
+            <Layers size={13} /> Voices:
           </span>
           {visibleVoices.map((v) => {
             const active = activeVoiceKeys.has(v.voiceKey);
@@ -3723,7 +3750,7 @@ export function App() {
           )}
         </div>
 
-        {/* Hint Mode & Keyboard Options */}
+        {/* Hint Mode, Piano Roll & DAW Popovers for Score & Keyboard Display */}
         <div className="hint-controls">
           <span className="ctrl-label">
             {hintMode === 'off' ? <EyeOff size={13} /> : <Eye size={13} />} Hints:
@@ -3735,8 +3762,8 @@ export function App() {
           >
             <option value="always">Always On</option>
             <option value="fade">Fade Opacity</option>
-            <option value="hesitation">On Mistake / Hesitation</option>
-            <option value="off">Off (Pure Reading)</option>
+            <option value="hesitation">On Hesitation</option>
+            <option value="off">Off (Reading)</option>
           </select>
 
           {hintMode === 'fade' && (
@@ -3752,103 +3779,6 @@ export function App() {
             />
           )}
 
-          <select
-            className="mini-select"
-            value={colorMode}
-            onChange={(e) => setColorMode(e.target.value as ColorMode)}
-            title="Color keyboard hints by Hand (LH violet / RH blue) or by Voice (great for Ricercar a 6)"
-          >
-            <option value="hand">Color: LH / RH</option>
-            <option value="voice">Color: Voice</option>
-          </select>
-
-          <select
-            className="mini-select"
-            value={keyRangeKey}
-            onChange={(e) => setKeyRangeKey(e.target.value as '61' | '76' | '88')}
-          >
-            <option value="61">61 Keys (QX61)</option>
-            <option value="76">76 Keys</option>
-            <option value="88">88 Keys</option>
-          </select>
-
-          <button
-            type="button"
-            className={`chip ${showNoteLabels ? 'active' : ''}`}
-            onClick={() => setShowNoteLabels((v) => !v)}
-          >
-            Labels
-          </button>
-          <button
-            type="button"
-            className={`chip ${showKeySigMarks ? 'active' : ''}`}
-            onClick={() => setShowKeySigMarks((v) => !v)}
-            title="Mark the piece's default key-signature sharps/flats (♯/♭) on the keyboard"
-          >
-            Key ♯/♭
-          </button>
-          <button
-            type="button"
-            className={`chip ${showAutoFingering ? 'active' : ''}`}
-            onClick={() => setShowAutoFingering((v) => !v)}
-            title="Automatically compute ergonomic RH/LH fingerings for pieces without written fingerings"
-          >
-            Auto-Finger
-          </button>
-          <button
-            type="button"
-            className={`chip ${showScoreFingerings ? 'active' : ''}`}
-            onClick={() => setShowScoreFingerings((v) => !v)}
-            title="Show finger numbers above each staff/clef on the sheet music (blue = RH, violet = LH, stacked for chords)"
-          >
-            Score Fingers
-          </button>
-          <button
-            type="button"
-            className={`chip ${showChordHints ? 'active' : ''}`}
-            onClick={() => setShowChordHints((v) => !v)}
-            title="Show arched harmonic chord hints (e.g. C maj, D min7/C, G7/B) above high-confidence chord & arpeggio spans"
-          >
-            Chords
-          </button>
-          <button
-            type="button"
-            className={`chip ${showRomanNumerals ? 'active' : ''}`}
-            onClick={() => {
-              setShowRomanNumerals((v) => {
-                const next = !v;
-                if (next) setShowChordHints(true);
-                return next;
-              });
-            }}
-            title="Display Roman numeral harmonic function (I, ii⁴₂, V⁶₅, V⁷/V) alongside chord arches"
-          >
-            Roman
-          </button>
-          <button
-            type="button"
-            className={`chip ${lookAheadMode ? 'active' : ''}`}
-            onClick={() => setLookAheadMode((v) => !v)}
-            title="Look-Ahead Trainer: gently dims already-played notes and the active beat column while playing so your eyes stay 1–2 beats ahead"
-          >
-            Look-Ahead
-          </button>
-          <button
-            type="button"
-            className={`chip ${showIntervalTags ? 'active' : ''}`}
-            onClick={() => setShowIntervalTags((v) => !v)}
-            title="Show subtle relative interval leap badges (+3, -5, 8ve) on melodic leaps to train intervallic sight-reading"
-          >
-            Intervals
-          </button>
-          <button
-            type="button"
-            className={`chip ${showPedalGuide ? 'active' : ''}`}
-            onClick={() => setShowPedalGuide((v) => !v)}
-            title="Syncopated Sustain Pedal Guide (CC64): live damper ribbon showing clean harmony-change lifts vs. blurred chords"
-          >
-            Pedal
-          </button>
           <button
             type="button"
             className={`chip ${showPianoRoll ? 'active' : ''}`}
@@ -3859,13 +3789,150 @@ export function App() {
             Piano Roll
           </button>
 
+          {(() => {
+            const scoreBadges: string[] = [];
+            if (showChordHints) scoreBadges.push(showRomanNumerals ? 'Roman' : 'Chords');
+            if (showScoreFingerings) scoreBadges.push('Fing');
+            if (lookAheadMode) scoreBadges.push('LA');
+            if (showIntervalTags) scoreBadges.push('Int');
+            const compactScoreBadges =
+              scoreBadges.length <= 2
+                ? scoreBadges
+                : [scoreBadges[0], `+${scoreBadges.length - 1}`];
+            return (
+              <ToolbarPopover
+                variant="chip"
+                icon={<Music size={12} />}
+                label="Score"
+                active={scoreBadges.length > 0}
+                badges={compactScoreBadges}
+                menuTitle="Sheet music overlays: chords, Roman numerals, fingerings, look-ahead & interval leaps"
+              >
+                <div className="tb-menu-header">Sheet Music Overlays</div>
+                <ToolbarToggleRow
+                  label="Chord Arches"
+                  badge="Chords"
+                  description="Harmonic chord symbols above arpeggio & chord spans"
+                  checked={showChordHints}
+                  onChange={() => setShowChordHints((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Roman Numerals"
+                  badge="I–V⁷"
+                  description="Show harmonic function (I, ii⁴₂, V⁶₅, V⁷/V) on chord pills"
+                  checked={showRomanNumerals}
+                  onChange={() => {
+                    setShowRomanNumerals((v) => {
+                      const next = !v;
+                      if (next) setShowChordHints(true);
+                      return next;
+                    });
+                  }}
+                />
+                <ToolbarToggleRow
+                  label="Score Fingerings"
+                  badge="1–5"
+                  description="Show finger numbers above treble & bass staves"
+                  checked={showScoreFingerings}
+                  onChange={() => setShowScoreFingerings((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Auto-Fingering Solver"
+                  description="Ergonomically generate RH/LH fingerings when not written"
+                  checked={showAutoFingering}
+                  onChange={() => setShowAutoFingering((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Interval Leap Callouts"
+                  badge="+3/-5"
+                  description="Mark melodic leaps ≥ 3 semitones to train intervallic reading"
+                  checked={showIntervalTags}
+                  onChange={() => setShowIntervalTags((v) => !v)}
+                />
+                <ToolbarToggleRow
+                  label="Look-Ahead Veil"
+                  badge="LA"
+                  description="Gently dim played notes & active beat to train reading ahead"
+                  checked={lookAheadMode}
+                  onChange={() => setLookAheadMode((v) => !v)}
+                />
+              </ToolbarPopover>
+            );
+          })()}
+
+          <ToolbarPopover
+            variant="chip"
+            icon={<Keyboard size={12} />}
+            label="Keyboard"
+            active={showPedalGuide}
+            badges={[`${keyRangeKey}k`, ...(showPedalGuide ? ['Pedal'] : [])]}
+            menuTitle="Keyboard size, color mode, note labels, key signature marks & sustain pedal ribbon"
+          >
+            <div className="tb-menu-header">Keyboard &amp; Display</div>
+            <div className="tb-select-row">
+              <span className="tb-toggle-label">Key Range</span>
+              <div className="segmented">
+                {(['61', '76', '88'] as const).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    className={keyRangeKey === sz ? 'active' : ''}
+                    onClick={() => setKeyRangeKey(sz)}
+                  >
+                    {sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="tb-select-row">
+              <span className="tb-toggle-label">Key Colors</span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={colorMode === 'hand' ? 'active' : ''}
+                  onClick={() => setColorMode('hand')}
+                >
+                  LH / RH
+                </button>
+                <button
+                  type="button"
+                  className={colorMode === 'voice' ? 'active' : ''}
+                  onClick={() => setColorMode('voice')}
+                >
+                  Voice
+                </button>
+              </div>
+            </div>
+            <div className="tb-menu-sep" />
+            <ToolbarToggleRow
+              label="Key Note Labels"
+              description="Show pitch names (C4, D4, ...) on keyboard keys"
+              checked={showNoteLabels}
+              onChange={() => setShowNoteLabels((v) => !v)}
+            />
+            <ToolbarToggleRow
+              label="Key Signature ♯/♭ Marks"
+              badge="♯/♭"
+              description="Highlight default key-signature accidentals on the keyboard"
+              checked={showKeySigMarks}
+              onChange={() => setShowKeySigMarks((v) => !v)}
+            />
+            <ToolbarToggleRow
+              label="Sustain Pedal Ribbon (CC64)"
+              badge="Pedal"
+              description="Live syncopated pedal clarity ribbon above the keyboard"
+              checked={showPedalGuide}
+              onChange={() => setShowPedalGuide((v) => !v)}
+            />
+          </ToolbarPopover>
+
           <button
             type="button"
             className="btn btn-icon"
             onClick={() => setZoom((z) => Math.max(0.6, +(z - 0.1).toFixed(2)))}
             title="Zoom out score"
           >
-            <ZoomOut size={14} />
+            <ZoomOut size={13} />
           </button>
           <button
             type="button"
@@ -3873,7 +3940,7 @@ export function App() {
             onClick={() => setZoom((z) => Math.min(1.5, +(z + 0.1).toFixed(2)))}
             title="Zoom in score"
           >
-            <ZoomIn size={14} />
+            <ZoomIn size={13} />
           </button>
         </div>
       </section>
