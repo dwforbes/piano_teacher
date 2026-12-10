@@ -3545,11 +3545,11 @@ export function App() {
         </div>
 
         {/* Tempo */}
-        <div className="control-group">
-          <span className="ctrl-label tempo-readout" title={`${tempoPercent}% tempo (${effectiveBpm} BPM)`}>
-            <strong>{tempoPercent}%</strong>
-            <span className="muted">({effectiveBpm})</span>
-          </span>
+        <div
+          className="tempo-pill"
+          title={`Tempo: ${tempoPercent}% (${effectiveBpm} BPM)`}
+        >
+          <span className="tempo-pill-label">Tempo</span>
           <input
             type="range"
             min={25}
@@ -3560,6 +3560,10 @@ export function App() {
             className="slider tempo-slider"
             aria-label="Tempo percentage"
           />
+          <span className="tempo-readout">
+            <strong>{tempoPercent}%</strong>
+            <span className="muted">{effectiveBpm} bpm</span>
+          </span>
         </div>
 
         {/* DAW Split-Buttons for Metronome & Practice Options */}
