@@ -716,6 +716,47 @@ export class PianoAudioEngine {
   }
 
   /**
+   * Soft, crisp low/high woodblock percussion cue for pitch-free Rhythm-Tap Mode
+   * (distinct lower pitch for LH taps, brighter higher pitch for RH taps).
+   */
+  public playRhythmTapCue(hand: 'LH' | 'RH', velocity = 0.78): void {
+    const ctx = this.ensureContext();
+    const t = ctx.currentTime;
+    const vel = Math.max(0.25, Math.min(1, velocity));
+
+    const osc = ctx.createOscillator();
+    const body = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+
+    osc.type = 'triangle';
+    body.type = 'sine';
+    const baseFreq = hand === 'LH' ? 420 : 780;
+    osc.frequency.setValueAtTime(baseFreq * 1.12, t);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.88, t + 0.045);
+    body.frequency.setValueAtTime(baseFreq * 2.02, t);
+    body.frequency.exponentialRampToValueAtTime(baseFreq * 1.65, t + 0.03);
+
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(baseFreq * 1.35, t);
+    filter.Q.setValueAtTime(2.6, t);
+
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(0.28 * vel, t + 0.0025);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.065);
+
+    osc.connect(filter);
+    body.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain ?? ctx.destination);
+
+    osc.start(t);
+    body.start(t);
+    osc.stop(t + 0.075);
+    body.stop(t + 0.075);
+  }
+
+  /**
    * Crisp metronome click (tracked in scheduledStops so stopping immediately cancels future clicks).
    * Supports 'accent' (downbeat), 'beat' (main beat), and 'sub' (soft off-beat "&" subdivision tick).
    */

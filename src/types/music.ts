@@ -133,9 +133,26 @@ export interface SheetPhantomNote {
   hand: Hand;
 }
 
+export interface TimingBiasPoint {
+  measureNumber: number;
+  beatInMeasure: number;
+  offsetMs: number;
+  hand: Hand;
+  status: 'hit' | 'early' | 'late' | 'missed';
+}
+
+export type MasteryLadderStage =
+  | 'lh'
+  | 'rh'
+  | 'wait_both'
+  | 'rhythm_slow'
+  | 'rhythm_target'
+  | 'mastered';
+
 export interface LoopAttemptSummary {
   timestamp: number;
   mode: PracticeMode;
+  rhythmTapOnly?: boolean;
   startMeasure: number;
   endMeasure: number;
   tempoPercent: number;
@@ -159,6 +176,8 @@ export interface LoopAttemptSummary {
   meanAbsOffsetMs: number;
   passed: boolean;
   measureScores: Record<number, number>; // measureNumber -> 0-100
+  /** Chronological per-note timing offsets for the Rushing vs. Dragging Timing Bias Strip */
+  timingPoints?: TimingBiasPoint[];
 }
 
 export interface MeasureMastery {

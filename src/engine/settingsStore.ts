@@ -14,9 +14,13 @@ export interface UserSettings {
   tempoPercent: number;
   metronomeOn: boolean;
   metronomeSubdivide: boolean;
+  metronomeDropout: boolean;
   countInOn: boolean;
   backingOn: boolean;
   autoRampOn: boolean;
+  autoWeanHints: boolean;
+  lookAheadMode: boolean;
+  rhythmTapOnly: boolean;
   waitPaced: boolean;
   enforceSustainHold: boolean;
   trackTouch: boolean;
@@ -30,6 +34,8 @@ export interface UserSettings {
   showAutoFingering: boolean;
   showScoreFingerings: boolean;
   showChordHints: boolean;
+  showRomanNumerals: boolean;
+  showIntervalTags: boolean;
   showPianoRoll: boolean;
   zoom: number;
   selectedStarterId: string;
@@ -47,9 +53,13 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   tempoPercent: 65,
   metronomeOn: true,
   metronomeSubdivide: false,
+  metronomeDropout: false,
   countInOn: true,
   backingOn: true,
   autoRampOn: true,
+  autoWeanHints: false,
+  lookAheadMode: false,
+  rhythmTapOnly: false,
   waitPaced: true,
   enforceSustainHold: false,
   trackTouch: false,
@@ -63,6 +73,8 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   showAutoFingering: true,
   showScoreFingerings: true,
   showChordHints: true,
+  showRomanNumerals: false,
+  showIntervalTags: false,
   showPianoRoll: false,
   zoom: 0.95,
   selectedStarterId: 'starter_ode_to_joy',
@@ -130,6 +142,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.metronomeSubdivide === 'boolean'
           ? parsed.metronomeSubdivide
           : DEFAULT_USER_SETTINGS.metronomeSubdivide,
+      metronomeDropout:
+        typeof parsed.metronomeDropout === 'boolean'
+          ? parsed.metronomeDropout
+          : DEFAULT_USER_SETTINGS.metronomeDropout,
       countInOn:
         typeof parsed.countInOn === 'boolean'
           ? parsed.countInOn
@@ -142,6 +158,18 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.autoRampOn === 'boolean'
           ? parsed.autoRampOn
           : DEFAULT_USER_SETTINGS.autoRampOn,
+      autoWeanHints:
+        typeof parsed.autoWeanHints === 'boolean'
+          ? parsed.autoWeanHints
+          : DEFAULT_USER_SETTINGS.autoWeanHints,
+      lookAheadMode:
+        typeof parsed.lookAheadMode === 'boolean'
+          ? parsed.lookAheadMode
+          : DEFAULT_USER_SETTINGS.lookAheadMode,
+      rhythmTapOnly:
+        typeof parsed.rhythmTapOnly === 'boolean'
+          ? parsed.rhythmTapOnly
+          : DEFAULT_USER_SETTINGS.rhythmTapOnly,
       waitPaced:
         typeof parsed.waitPaced === 'boolean'
           ? parsed.waitPaced
@@ -194,6 +222,14 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.showChordHints === 'boolean'
           ? parsed.showChordHints
           : DEFAULT_USER_SETTINGS.showChordHints,
+      showRomanNumerals:
+        typeof parsed.showRomanNumerals === 'boolean'
+          ? parsed.showRomanNumerals
+          : DEFAULT_USER_SETTINGS.showRomanNumerals,
+      showIntervalTags:
+        typeof parsed.showIntervalTags === 'boolean'
+          ? parsed.showIntervalTags
+          : DEFAULT_USER_SETTINGS.showIntervalTags,
       showPianoRoll:
         typeof parsed.showPianoRoll === 'boolean'
           ? parsed.showPianoRoll

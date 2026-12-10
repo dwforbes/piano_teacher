@@ -10,7 +10,21 @@ import {
 } from '../musicXmlParser';
 import { assignAutoFingerings } from '../fingeringSolver';
 import { analyzeDifficulty } from '../difficultyAnalyzer';
-import { analyzeScoreChords, describeChordSpan } from '../chordAnalyzer';
+import {
+  analyzeScoreChords,
+  describeChordSpan,
+  detectIsMinorKey,
+  formatRomanNumeral,
+} from '../chordAnalyzer';
+import { computePhraseLadderState, selectWeakestPhrase } from '../progressStore';
+import { generateKeyWarmupXml, generateSightReadingXml } from '../exerciseGenerator';
+import {
+  evaluateChoiceAnswer,
+  evaluateMidiChordBuffer,
+  evaluateMidiNoteAnswer,
+  formatIntervalLeapLabel,
+  generateFlashQuestion,
+} from '../flashDrillEngine';
 import {
   buildSystemRollBars,
   computeConstantPieceRollLayout,
@@ -1391,5 +1405,322 @@ describe('pianoRollLayout (horizontal notehead correlation & system clipping)', 
       tied: true,
       compoundBeatsLabel: '2½',
     });
+  });
+});
+
+describe('Phase 1 practice precision engines', () => {
+  it('scores Rhythm-Tap mode pitch-freely by hand, collapses simultaneous chord attacks to 1 tap, and emits timingPoints', () => {
+    // Beat 0: LH chord (C3+G3) + RH note (E4); Beat 1: RH note (G4)
+    const notes: NoteEvent[] = [
+      makeNote({ id: 'lh_c', midi: 48, hand: 'LH', startBeat: 0, measureNumber: 1, beatInMeasure: 0 }),
+      makeNote({ id: 'lh_g', midi: 55, hand: 'LH', startBeat: 0, measureNumber: 1, beatInMeasure: 0 }),
+      makeNote({ id: 'rh_e', midi: 64, hand: 'RH', startBeat: 0, measureNumber: 1, beatInMeasure: 0 }),
+      makeNote({ id: 'rh_g', midi: 67, hand: 'RH', startBeat: 1, measureNumber: 1, beatInMeasure: 1 }),
+    ];
+
+    const session = new RhythmScoringSession({
+      notes,
+      loopStartBeat: 0,
+      bpm: 120, // 500ms per beat
+      tempoPercent: 100,
+      startMeasure: 1,
+      endMeasure: 1,
+      rhythmTapOnly: true,
+      handFilter: 'both',
+      splitMidi: 60,
+    });
+
+    // Tap arbitrary LH key (MIDI 41 < 60) at +10ms -> matches BOTH simultaneous LH chord notes!
+    const fbLh = session.recordNoteOn(41, 10, 0.8);
+    expect(fbLh).not.toBeNull();
+    expect(fbLh!.status).toBe('hit');
+
+    // Tap arbitrary RH key (MIDI 79 >= 60) at -15ms -> matches beat 0 RH note
+    const fbRh1 = session.recordNoteOn(79, -15, 0.8);
+    expect(fbRh1).not.toBeNull();
+    expect(fbRh1!.status).toBe('hit');
+
+    // Tap arbitrary RH key (MIDI 62 >= 60) slightly late (+115ms) for beat 1 (500ms -> 615ms)
+    const fbRh2 = session.recordNoteOn(62, 615, 0.8);
+    expect(fbRh2).not.toBeNull();
+    expect(fbRh2!.status).toBe('late');
+
+    const summary = session.finalize(90, 2000);
+    expect(summary.rhythmTapOnly).toBe(true);
+    expect(summary.hitCount).toBe(4); // all 4 notes matched cleanly (LH chord collapsed to 1 tap)
+    expect(summary.wrongNoteCount).toBe(0);
+    expect(summary.timingPoints).toBeDefined();
+    expect(summary.timingPoints!.length).toBeGreaterThanOrEqual(3);
+    expect(summary.timingPoints!.some((p) => p.status === 'late' && p.offsetMs > 80)).toBe(true);
+  });
+
+  it('formats Roman numeral harmony with inversions and secondary dominants in major and minor keys', () => {
+    // C major (0 fifths): C maj = I, D min7/C = ii⁴₂, G7/B = V⁶₅, D7 = V⁷/V
+    expect(formatRomanNumeral({ rootPc: 0, quality: 'maj', bassPc: 0 }, 0, false)).toBe('I');
+    expect(formatRomanNumeral({ rootPc: 2, quality: 'min7', bassPc: 0 }, 0, false)).toBe('ii⁴₂');
+    expect(formatRomanNumeral({ rootPc: 7, quality: 'dom7', bassPc: 11 }, 0, false)).toBe('V⁶₅');
+    expect(formatRomanNumeral({ rootPc: 2, quality: 'dom7', bassPc: 2 }, 0, false)).toBe('V⁷/V');
+
+    // C minor (-3 fifths): C min = i, F min = iv, G7 = V⁷, B dim7 = vii°⁷
+    expect(formatRomanNumeral({ rootPc: 0, quality: 'min', bassPc: 0 }, -3, true)).toBe('i');
+    expect(formatRomanNumeral({ rootPc: 5, quality: 'min', bassPc: 5 }, -3, true)).toBe('iv');
+    expect(formatRomanNumeral({ rootPc: 7, quality: 'dom7', bassPc: 7 }, -3, true)).toBe('V⁷');
+    expect(formatRomanNumeral({ rootPc: 11, quality: 'dim7', bassPc: 11 }, -3, true)).toBe('vii°⁷');
+
+    // Detect C minor vs Eb major from title/notes
+    const cMinNotes: NoteEvent[] = [
+      makeNote({ midi: 48, startBeat: 0 }),
+      makeNote({ midi: 60, startBeat: 0 }),
+      makeNote({ midi: 63, startBeat: 1 }),
+      makeNote({ midi: 71, startBeat: 2 }), // B natural leading tone!
+      makeNote({ midi: 48, startBeat: 3 }),
+    ];
+    const mkScore = (title: string, fifths: number, notes: NoteEvent[]): ParsedScore => ({
+      id: title,
+      title,
+      composer: 'Test',
+      xmlText: '',
+      defaultTempoBpm: 100,
+      tempoEvents: [],
+      keySignature: buildKeySignatureInfo(fifths),
+      measures: [],
+      notes,
+      voices: [],
+      minMidi: 48,
+      maxMidi: 72,
+      difficulty: analyzeDifficulty({ notes, bpm: 100, keySignature: buildKeySignatureInfo(fifths) }),
+    });
+    expect(detectIsMinorKey(mkScore('Fugue No. 2 in C Minor', -3, cMinNotes))).toBe(true);
+    expect(
+      detectIsMinorKey(mkScore('Prelude in C Major', 0, [makeNote({ midi: 60 }), makeNote({ midi: 64 })])),
+    ).toBe(false);
+  });
+
+  it('selects the weakest phrase with a 1-bar lead-in and computes Mastery Ladder progress', () => {
+    const measures: MeasureInfo[] = Array.from({ length: 8 }, (_, i) => ({
+      index: i,
+      number: i + 1,
+      startBeat: i * 4,
+      durationBeats: 4,
+      timeSigBeats: 4,
+      timeSigBeatType: 4,
+      tempoBpm: 100,
+      keyFifths: 0,
+    }));
+
+    const now = Date.now();
+    const mkStat = (
+      measureNumber: number,
+      bestWaitScore: number,
+      bestRhythmScore: number,
+      bestTempoPercent: number,
+      attempts: number,
+      passedAttempts: number,
+    ) => ({
+      measureNumber,
+      bestWaitScore,
+      bestRhythmScore,
+      bestTempoPercent,
+      attempts,
+      passedAttempts,
+      lastPracticedAt: now,
+    });
+
+    const progress = {
+      scoreId: 'test',
+      updatedAt: now,
+      measures: {
+        1: mkStat(1, 98, 95, 100, 4, 4),
+        2: mkStat(2, 96, 94, 100, 4, 4),
+        3: mkStat(3, 95, 92, 95, 3, 3),
+        4: mkStat(4, 94, 91, 90, 3, 3),
+        5: mkStat(5, 45, 30, 60, 2, 0),
+        6: mkStat(6, 50, 35, 60, 2, 0),
+        7: mkStat(7, 60, 40, 60, 2, 0),
+        8: mkStat(8, 92, 88, 90, 3, 2),
+      },
+    };
+
+    const weakest = selectWeakestPhrase(measures, progress, 3);
+    expect(weakest).not.toBeNull();
+    // Weakest 3-bar core is mm.5-7 -> with 1-bar lead-in starts at m.4!
+    expect(weakest!.startMeasure).toBe(4);
+    expect(weakest!.endMeasure).toBe(7);
+
+    // Ladder on mastered mm.1-4 should mark all steps done; on weak mm.5-7 should point to Wait/early steps
+    const masteredLadder = computePhraseLadderState(measures, progress, 1, 4);
+    expect(masteredLadder.steps.every((s) => s.done)).toBe(true);
+
+    const weakLadder = computePhraseLadderState(measures, progress, 5, 7);
+    expect(weakLadder.steps.find((s) => s.id === 'rhythm_target')!.done).toBe(false);
+    expect(weakLadder.steps.some((s) => s.active)).toBe(true);
+  });
+});
+
+describe('Phase 2 Key Warm-Up & Sight-Reading MusicXML generators', () => {
+  const verifyVoiceMeasureDurations = (xml: string, expectedMeasureDivs: number, expectedBars: number) => {
+    const measureBlocks = Array.from(xml.matchAll(/<measure number="(\d+)">([\s\S]*?)<\/measure>/g));
+    expect(measureBlocks).toHaveLength(expectedBars);
+    for (const [, mNum, body] of measureBlocks) {
+      const voiceTotals: Record<string, number> = {};
+      const noteBlocks = Array.from(body.matchAll(/<note>([\s\S]*?)<\/note>/g));
+      for (const [, nBody] of noteBlocks) {
+        if (/<chord\/>/.test(nBody)) continue;
+        const durMatch = nBody.match(/<duration>(\d+)<\/duration>/);
+        const voiceMatch = nBody.match(/<voice>(\d+)<\/voice>/);
+        expect(durMatch, `m.${mNum} note missing duration`).not.toBeNull();
+        expect(voiceMatch, `m.${mNum} note missing voice`).not.toBeNull();
+        const v = voiceMatch![1];
+        voiceTotals[v] = (voiceTotals[v] ?? 0) + Number(durMatch![1]);
+      }
+      expect(voiceTotals['1'], `m.${mNum} RH duration mismatch`).toBe(expectedMeasureDivs);
+      expect(voiceTotals['2'], `m.${mNum} LH duration mismatch`).toBe(expectedMeasureDivs);
+    }
+  };
+
+  it('generates canonically fingered Key Warm-Ups across major & harmonic minor keys with exact 4/4 bar durations', () => {
+    // F major 1-octave scale: RH must use canonical 1-2-3-4-1-2-3-4 fingering (no thumb on Bb!)
+    const fMajScale = generateKeyWarmupXml({
+      keyFifths: -1,
+      mode: 'major',
+      kind: 'scale',
+      octaves: 1,
+      hands: 'both',
+    });
+    expect(fMajScale.keyLabel).toBe('F Major');
+    verifyVoiceMeasureDurations(fMajScale.xml, 16, 4);
+    const fMajRhFingers = Array.from(
+      fMajScale.xml.matchAll(/<voice>1<\/voice>[\s\S]*?<fingering>(\d)<\/fingering>/g),
+    ).map((m) => Number(m[1]));
+    expect(fMajRhFingers.slice(0, 8)).toEqual([1, 2, 3, 4, 1, 2, 3, 4]);
+    // Must spell Bb (B with alter -1), never A#
+    expect(fMajScale.xml).toContain('<step>B</step>\n          <alter>-1</alter>');
+
+    // C minor full routine (scale + arpeggio + cadence): must include harmonic minor raised leading tone B natural!
+    const cMinFull = generateKeyWarmupXml({
+      keyFifths: -3,
+      mode: 'minor',
+      kind: 'full',
+      octaves: 1,
+      hands: 'both',
+    });
+    expect(cMinFull.keyLabel).toBe('C Minor');
+    verifyVoiceMeasureDurations(cMinFull.xml, 16, 10); // 4 scale + 2 arpeggio + 4 cadence
+    expect(cMinFull.xml).toContain('<step>B</step>\n          <octave>'); // B natural (no alter)
+
+    // Bb major 2-octave scale: exact 4 bars of 8ths
+    const bbScale2 = generateKeyWarmupXml({
+      keyFifths: -2,
+      mode: 'major',
+      kind: 'scale',
+      octaves: 2,
+      hands: 'both',
+    });
+    verifyVoiceMeasureDurations(bbScale2.xml, 16, 4);
+  });
+
+  it('generates deterministic unseen Sight-Reading pieces across Levels 1–4 and 4/4, 3/4, 6/8 with exact bar durations', () => {
+    const cases = [
+      { level: 1 as const, bars: 4 as const, timeSig: '4/4' as const, expectedDivs: 16, fifths: 0, mode: 'major' as const },
+      { level: 2 as const, bars: 8 as const, timeSig: '3/4' as const, expectedDivs: 12, fifths: 1, mode: 'major' as const },
+      { level: 3 as const, bars: 4 as const, timeSig: '6/8' as const, expectedDivs: 12, fifths: -2, mode: 'major' as const },
+      { level: 4 as const, bars: 8 as const, timeSig: '4/4' as const, expectedDivs: 16, fifths: -3, mode: 'minor' as const },
+    ];
+
+    for (const c of cases) {
+      const a = generateSightReadingXml({
+        keyFifths: c.fifths,
+        mode: c.mode,
+        level: c.level,
+        bars: c.bars,
+        timeSig: c.timeSig,
+        hands: 'both',
+        seed: 424242,
+      });
+      const b = generateSightReadingXml({
+        keyFifths: c.fifths,
+        mode: c.mode,
+        level: c.level,
+        bars: c.bars,
+        timeSig: c.timeSig,
+        hands: 'both',
+        seed: 424242,
+      });
+      // Deterministic for identical seed
+      expect(a.xml).toBe(b.xml);
+      verifyVoiceMeasureDurations(a.xml, c.expectedDivs, c.bars);
+    }
+
+    // Different seeds must produce fresh unseen music
+    const first = generateSightReadingXml({
+      keyFifths: 0,
+      mode: 'major',
+      level: 2,
+      bars: 4,
+      timeSig: '4/4',
+      hands: 'both',
+      seed: 101,
+    });
+    const second = generateSightReadingXml({
+      keyFifths: 0,
+      mode: 'major',
+      level: 2,
+      bars: 4,
+      timeSig: '4/4',
+      hands: 'both',
+      seed: 202,
+    });
+    expect(first.xml).not.toBe(second.xml);
+  });
+});
+
+describe('Phase 3 MIDI Flash Drills & Interval Leap Callouts', () => {
+  it('generates and evaluates Key Signature, Scale Degree, Interval Ear, and Chord Ear questions via MIDI & choices', () => {
+    const fixedRng = () => 0.25;
+
+    // 1. Key Signature ID: accepts tonic in any octave
+    const ksQ = generateFlashQuestion('key_sig', 'basic', fixedRng);
+    expect(ksQ.staffKeyFifths).toBeDefined();
+    expect(ksQ.choices).toHaveLength(4);
+    const tonicPc = ksQ.expectedPitchClasses![0];
+    expect(evaluateMidiNoteAnswer(ksQ, 48 + tonicPc)!.correct).toBe(true);
+    expect(evaluateMidiNoteAnswer(ksQ, 60 + ((tonicPc + 1) % 12))!.correct).toBe(false);
+    expect(evaluateChoiceAnswer(ksQ, ksQ.correctChoiceId).correct).toBe(true);
+
+    // 2. Scale Degree Finder
+    const sdQ = generateFlashQuestion('scale_degree', 'full', fixedRng);
+    const degPc = sdQ.expectedPitchClasses![0];
+    expect(evaluateMidiNoteAnswer(sdQ, 72 + degPc)!.correct).toBe(true);
+    expect(evaluateMidiNoteAnswer(sdQ, 72 + ((degPc + 2) % 12))!.correct).toBe(false);
+
+    // 3. Interval Ear Trainer: accepts exact target MIDI note
+    const ivQ = generateFlashQuestion('interval_ear', 'basic', fixedRng);
+    expect(ivQ.audioMidis).toHaveLength(2);
+    expect(evaluateMidiNoteAnswer(ivQ, ivQ.expectedExactMidi!)!.correct).toBe(true);
+    expect(evaluateMidiNoteAnswer(ivQ, ivQ.expectedExactMidi! + 1)!.correct).toBe(false);
+
+    // 4. Chord Quality Ear Trainer: waits until enough unique pitch classes are played, then evaluates chord
+    const chQ = generateFlashQuestion('chord_ear', 'basic', fixedRng);
+    const pcs = chQ.expectedPitchClasses!;
+    // Too few notes pressed yet -> returns null (still collecting chord)
+    expect(evaluateMidiChordBuffer(chQ, [60 + pcs[0], 60 + pcs[1]])).toBeNull();
+    // Exact chord pitch classes (even in another octave / inversion) -> correct!
+    const playedChord = pcs.map((pc, i) => (i === 0 ? 72 + pc : 60 + pc));
+    expect(evaluateMidiChordBuffer(chQ, playedChord)!.correct).toBe(true);
+    // Wrong chord quality -> incorrect
+    const wrongChord = [60 + pcs[0], 60 + ((pcs[1] + 1) % 12), 60 + pcs[2]];
+    expect(evaluateMidiChordBuffer(chQ, wrongChord)!.correct).toBe(false);
+  });
+
+  it('formats melodic interval leaps >= 3 semitones and suppresses steps/unisons', () => {
+    expect(formatIntervalLeapLabel(0)).toBeNull();
+    expect(formatIntervalLeapLabel(1)).toBeNull();
+    expect(formatIntervalLeapLabel(-2)).toBeNull();
+    expect(formatIntervalLeapLabel(3)).toBe('+3');
+    expect(formatIntervalLeapLabel(4)).toBe('+3');
+    expect(formatIntervalLeapLabel(-7)).toBe('-5');
+    expect(formatIntervalLeapLabel(12)).toBe('+8ve');
+    expect(formatIntervalLeapLabel(-12)).toBe('-8ve');
+    expect(formatIntervalLeapLabel(6)).toBe('+TT');
   });
 });

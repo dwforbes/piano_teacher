@@ -8,6 +8,7 @@ import {
   EyeOff,
   Flame,
   Gamepad2,
+  GraduationCap,
   Hand as HandIcon,
   Headphones,
   Layers,
@@ -87,7 +88,12 @@ import {
 } from './engine/scoringEngine';
 import { TempoMap } from './engine/tempoMap';
 import { analyzeDifficulty } from './engine/difficultyAnalyzer';
-import { analyzeScoreChords } from './engine/chordAnalyzer';
+import { analyzeScoreChords, detectIsMinorKey } from './engine/chordAnalyzer';
+import {
+  GeneratedExercise,
+  SightReadingOptions,
+  generateSightReadingXml,
+} from './engine/exerciseGenerator';
 import {
   PatternOccurrence,
   RecurringPattern,
@@ -104,6 +110,9 @@ import { SheetMusicViewer } from './components/SheetMusicViewer';
 import { PianoKeyboard } from './components/PianoKeyboard';
 import { MasteryHeatmap } from './components/MasteryHeatmap';
 import { StructureExplorer } from './components/StructureExplorer';
+import { TimingBiasStrip } from './components/TimingBiasStrip';
+import { TrainingStudio, TrainingTab } from './components/TrainingStudio';
+import { FlashDrillsPanel } from './components/FlashDrillsPanel';
 
 export function App() {
   // Load persisted studio settings once on boot
@@ -163,9 +172,12 @@ export function App() {
   const [tempoPercent, setTempoPercent] = useState(initialSettings.tempoPercent);
   const [metronomeOn, setMetronomeOn] = useState(initialSettings.metronomeOn);
   const [metronomeSubdivide, setMetronomeSubdivide] = useState(initialSettings.metronomeSubdivide);
+  const [metronomeDropout, setMetronomeDropout] = useState(initialSettings.metronomeDropout);
   const [countInOn, setCountInOn] = useState(initialSettings.countInOn);
   const [backingOn, setBackingOn] = useState(initialSettings.backingOn);
   const [autoRampOn, setAutoRampOn] = useState(initialSettings.autoRampOn);
+  const [autoWeanHints, setAutoWeanHints] = useState(initialSettings.autoWeanHints);
+  const [rhythmTapOnly, setRhythmTapOnly] = useState(initialSettings.rhythmTapOnly);
   const [waitPaced, setWaitPaced] = useState(initialSettings.waitPaced);
   const [enforceSustainHold, setEnforceSustainHold] = useState(initialSettings.enforceSustainHold);
   const [trackTouch, setTrackTouch] = useState(initialSettings.trackTouch);
@@ -182,9 +194,34 @@ export function App() {
   const [showAutoFingering, setShowAutoFingering] = useState(initialSettings.showAutoFingering);
   const [showScoreFingerings, setShowScoreFingerings] = useState(initialSettings.showScoreFingerings);
   const [showChordHints, setShowChordHints] = useState(initialSettings.showChordHints);
+  const [showRomanNumerals, setShowRomanNumerals] = useState(initialSettings.showRomanNumerals);
+  const [lookAheadMode, setLookAheadMode] = useState(initialSettings.lookAheadMode);
+  const [showIntervalTags, setShowIntervalTags] = useState(initialSettings.showIntervalTags);
   const [showPianoRoll, setShowPianoRoll] = useState(initialSettings.showPianoRoll);
+  const [showTimingBias, setShowTimingBias] = useState(true);
   const [showDifficultyDetails, setShowDifficultyDetails] = useState(false);
   const [showStructurePanel, setShowStructurePanel] = useState(false);
+  const [showTrainingStudio, setShowTrainingStudio] = useState(false);
+  const [trainingTab, setTrainingTab] = useState<TrainingTab>('warmup');
+  const [flashMidiEvent, setFlashMidiEvent] = useState<{ midi: number; seq: number } | null>(null);
+  const flashMidiSeqRef = useRef(0);
+  const isFlashDrillActiveRef = useRef(false);
+  isFlashDrillActiveRef.current = showTrainingStudio && trainingTab === 'flash';
+  const [activeTraining, setActiveTraining] = useState<{
+    kind: 'warmup' | 'sightread';
+    subtitle: string;
+    sightReadOpts?: SightReadingOptions;
+    originalTitle: string;
+  } | null>(null);
+  const savedRepertoireRef = useRef<{
+    score: ParsedScore;
+    starterId: string;
+    startMeasure: number;
+    endMeasure: number;
+    handFilter: HandFilter;
+    hintMode: HintMode;
+    showScoreFingerings: boolean;
+  } | null>(null);
   const [pinnedPatternId, setPinnedPatternId] = useState<string | null>(null);
   const [hoveredPatternId, setHoveredPatternId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(initialSettings.zoom);
@@ -317,6 +354,7 @@ export function App() {
 
   // Analyze high-confidence harmonic chord spans across the piece for arched sight-reading hints
   const chordSpans = useMemo(() => analyzeScoreChords(score), [score]);
+  const scoreIsMinor = useMemo(() => detectIsMinorKey(score), [score]);
 
   // Analyze repeating sections (Both/RH/LH) and transposed/cross-hand motifs for learning strategy
   const structureReport = useMemo(() => analyzeScoreStructure(score), [score]);
@@ -357,6 +395,12 @@ export function App() {
   const autoRampRef = useRef(autoRampOn);
   autoRampRef.current = autoRampOn;
 
+  const autoWeanHintsRef = useRef(autoWeanHints);
+  autoWeanHintsRef.current = autoWeanHints;
+
+  const rhythmTapOnlyRef = useRef(rhythmTapOnly);
+  rhythmTapOnlyRef.current = rhythmTapOnly;
+
   const streakRef = useRef(streak);
   streakRef.current = streak;
 
@@ -365,6 +409,9 @@ export function App() {
 
   const hintModeRef = useRef(hintMode);
   hintModeRef.current = hintMode;
+
+  const hintOpacityRef = useRef(hintOpacity);
+  hintOpacityRef.current = hintOpacity;
 
   const waitPacedRef = useRef(waitPaced);
   waitPacedRef.current = waitPaced;
@@ -578,6 +625,80 @@ export function App() {
     waitPassFinishedRef.current = false;
   }, []);
 
+  const launchGeneratedExercise = useCallback(
+    (
+      kind: 'warmup' | 'sightread',
+      exercise: GeneratedExercise,
+      hands: HandFilter,
+      sightReadOpts?: SightReadingOptions,
+    ) => {
+      if (!savedRepertoireRef.current) {
+        savedRepertoireRef.current = {
+          score,
+          starterId: selectedStarterId,
+          startMeasure,
+          endMeasure,
+          handFilter,
+          hintMode,
+          showScoreFingerings,
+        };
+      }
+      const parsed = parseMusicXml(exercise.xml, exercise.id);
+      applyScore(parsed);
+      setHandFilter(hands);
+      setStartMeasure(1);
+      setEndMeasure(Math.max(1, parsed.measures.length));
+      if (kind === 'warmup') {
+        setShowScoreFingerings(true);
+      } else if (hintMode === 'always') {
+        setHintMode('hesitation');
+      }
+      setActiveTraining({
+        kind,
+        subtitle: exercise.subtitle,
+        sightReadOpts,
+        originalTitle: savedRepertoireRef.current.score.title,
+      });
+      setShowTrainingStudio(false);
+    },
+    [
+      score,
+      selectedStarterId,
+      startMeasure,
+      endMeasure,
+      handFilter,
+      hintMode,
+      showScoreFingerings,
+      applyScore,
+    ],
+  );
+
+  const handleNextUnseenSightRead = useCallback(() => {
+    if (!activeTraining?.sightReadOpts) return;
+    const nextOpts: SightReadingOptions = {
+      ...activeTraining.sightReadOpts,
+      seed: Math.floor(Math.random() * 1_000_000_000),
+    };
+    const nextEx = generateSightReadingXml(nextOpts);
+    launchGeneratedExercise('sightread', nextEx, nextOpts.hands, nextOpts);
+  }, [activeTraining, launchGeneratedExercise]);
+
+  const handleReturnToRepertoire = useCallback(() => {
+    const saved = savedRepertoireRef.current;
+    if (!saved) {
+      setActiveTraining(null);
+      return;
+    }
+    savedRepertoireRef.current = null;
+    setActiveTraining(null);
+    applyScore(saved.score, saved.starterId);
+    setStartMeasure(saved.startMeasure);
+    setEndMeasure(saved.endMeasure);
+    setHandFilter(saved.handFilter);
+    setHintMode(saved.hintMode);
+    setShowScoreFingerings(saved.showScoreFingerings);
+  }, [applyScore]);
+
   // Cancel any in-flight Wait Mode beat-hold glide
   const cancelWaitHold = useCallback(() => {
     if (waitRafRef.current !== null) {
@@ -665,9 +786,12 @@ export function App() {
       tempoPercent,
       metronomeOn,
       metronomeSubdivide,
+      metronomeDropout,
       countInOn,
       backingOn,
       autoRampOn,
+      autoWeanHints,
+      rhythmTapOnly,
       waitPaced,
       enforceSustainHold,
       trackTouch,
@@ -681,6 +805,9 @@ export function App() {
       showAutoFingering,
       showScoreFingerings,
       showChordHints,
+      showRomanNumerals,
+      lookAheadMode,
+      showIntervalTags,
       showPianoRoll,
       zoom,
       selectedStarterId: selectedStarterId === 'custom' ? initialSettings.selectedStarterId : selectedStarterId,
@@ -697,9 +824,12 @@ export function App() {
     tempoPercent,
     metronomeOn,
     metronomeSubdivide,
+    metronomeDropout,
     countInOn,
     backingOn,
     autoRampOn,
+    autoWeanHints,
+    rhythmTapOnly,
     waitPaced,
     enforceSustainHold,
     trackTouch,
@@ -713,6 +843,9 @@ export function App() {
     showAutoFingering,
     showScoreFingerings,
     showChordHints,
+    showRomanNumerals,
+    lookAheadMode,
+    showIntervalTags,
     showPianoRoll,
     zoom,
     selectedStarterId,
@@ -784,12 +917,34 @@ export function App() {
   const handleLoopComplete = useCallback(
     (summary: LoopAttemptSummary) => {
       setLastSummary(summary);
+      if (summary.timingPoints && summary.timingPoints.length > 0) {
+        setShowTimingBias(true);
+      }
       setLoopIteration((n) => n + 1);
       const updatedProgress = recordAttemptProgress(score.id, summary);
       setProgress(updatedProgress);
 
+      const bannerParts: string[] = [];
+      let nextTempoOverride: number | undefined;
+
       if (summary.passed) {
         const nextStreak = streakRef.current + 1;
+
+        // Auto-Wean Hints: progressively reduce visual crutches after passing loops
+        if (autoWeanHintsRef.current) {
+          if (hintModeRef.current === 'always') {
+            setHintMode('fade');
+            setHintOpacity(0.55);
+            bannerParts.push('Auto-Wean: Hints faded to 55%');
+          } else if (hintModeRef.current === 'fade' && hintOpacityRef.current > 0.35) {
+            setHintMode('hesitation');
+            bannerParts.push('Auto-Wean: Hints now On Hesitation only');
+          } else if (hintModeRef.current === 'hesitation') {
+            setHintMode('off');
+            bannerParts.push('Auto-Wean: Pure Sight-Reading (Hints Off)!');
+          }
+        }
+
         if (
           summary.mode === 'rhythm' &&
           autoRampRef.current &&
@@ -801,9 +956,8 @@ export function App() {
           streakRef.current = 0;
           setTempoPercent(nextTempo);
           tempoPercentRef.current = nextTempo;
-          setRampBanner(`Streak ${streakTarget}/${streakTarget}! Auto-ramped tempo → ${nextTempo}%`);
-          window.setTimeout(() => setRampBanner(null), 4000);
-          return nextTempo;
+          bannerParts.unshift(`Streak ${streakTarget}/${streakTarget}! Auto-ramped tempo → ${nextTempo}%`);
+          nextTempoOverride = nextTempo;
         } else {
           setStreak(nextStreak);
           streakRef.current = nextStreak;
@@ -812,7 +966,13 @@ export function App() {
         setStreak(0);
         streakRef.current = 0;
       }
-      return undefined;
+
+      if (bannerParts.length > 0) {
+        setRampBanner(bannerParts.join(' · '));
+        window.setTimeout(() => setRampBanner(null), 4200);
+      }
+
+      return nextTempoOverride;
     },
     [score.id, streakTarget],
   );
@@ -892,6 +1052,8 @@ export function App() {
       if (metronomeOn) {
         for (const m of score.measures) {
           if (m.number < startMeasure || m.number > endMeasure) continue;
+          // Drop-Out Metronome: alternate 1 bar audible, 1 bar silent to build internal pulse
+          if (metronomeDropout && (m.number - startMeasure) % 2 === 1) continue;
           const beatStep = 4 / m.timeSigBeatType;
           for (let b = 0; b < m.timeSigBeats; b++) {
             const absBeat = m.startBeat + b * beatStep;
@@ -950,6 +1112,9 @@ export function App() {
           startMeasure,
           endMeasure,
           beatToSeconds: (beat) => tempoMap.beatToSeconds(beat),
+          rhythmTapOnly: rhythmTapOnlyRef.current,
+          handFilter,
+          splitMidi: 60,
         });
       } else {
         rhythmSessionRef.current = null;
@@ -1110,13 +1275,17 @@ export function App() {
             setNoteProgress({
               progress: 1,
               phase: 'idle',
-              label: `Done: ${finishedSummary.overallScore}% (Pitch ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}% · Hold ${finishedSummary.holdScore}%) — Space to play again`,
+              label: finishedSummary.rhythmTapOnly
+                ? `Rhythm Tap Done: ${finishedSummary.overallScore}% (Hits ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}% · ${finishedSummary.avgOffsetMs >= 0 ? '+' : ''}${finishedSummary.avgOffsetMs}ms) — Space to play again`
+                : `Done: ${finishedSummary.overallScore}% (Pitch ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}% · Hold ${finishedSummary.holdScore}%) — Space to play again`,
               holdingMidis: new Set(),
               beatLabel: `mm.${startMeasure}–${endMeasure}`,
             });
             setTimedLiveNote(
               {
-                text: `Pass done: ${finishedSummary.overallScore}% (Pitch ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}%)`,
+                text: finishedSummary.rhythmTapOnly
+                  ? `Rhythm Tap: ${finishedSummary.overallScore}% (Time ${finishedSummary.timingScore}% · ${finishedSummary.avgOffsetMs >= 0 ? '+' : ''}${finishedSummary.avgOffsetMs}ms)`
+                  : `Pass done: ${finishedSummary.overallScore}% (Pitch ${finishedSummary.pitchAccuracy}% · Time ${finishedSummary.timingScore}%)`,
                 tone: finishedSummary.passed ? 'good' : 'warn',
               },
               6,
@@ -1145,6 +1314,9 @@ export function App() {
       countInOn,
       metronomeOn,
       metronomeSubdivide,
+      metronomeDropout,
+      handFilter,
+      rhythmTapOnly,
       loopNotesActive,
       loopNotesBacking,
       handleLoopComplete,
@@ -1213,6 +1385,7 @@ export function App() {
     tempoPercent,
     metronomeOn,
     metronomeSubdivide,
+    metronomeDropout,
     backingOn,
     expressiveTempo,
     temperamentId,
@@ -1246,18 +1419,22 @@ export function App() {
       }
 
       while (nextBeatSec < now + LOOKAHEAD_SEC) {
-        const isDownbeat = beatIdx % beatsPerBar === 0;
-        const cancelMain = audioEngine.playMetronomeClick(
-          isDownbeat ? 'accent' : 'beat',
-          nextBeatSec,
-          false,
-        );
-        pendingCancels.push({ time: nextBeatSec, cancel: cancelMain });
+        const barIdx = Math.floor(beatIdx / beatsPerBar);
+        const isSilentBar = metronomeDropout && barIdx % 2 === 1;
+        if (!isSilentBar) {
+          const isDownbeat = beatIdx % beatsPerBar === 0;
+          const cancelMain = audioEngine.playMetronomeClick(
+            isDownbeat ? 'accent' : 'beat',
+            nextBeatSec,
+            false,
+          );
+          pendingCancels.push({ time: nextBeatSec, cancel: cancelMain });
 
-        if (metronomeSubdivide) {
-          const subTime = nextBeatSec + beatStepSec / 2;
-          const cancelSub = audioEngine.playMetronomeClick('sub', subTime, false);
-          pendingCancels.push({ time: subTime, cancel: cancelSub });
+          if (metronomeSubdivide) {
+            const subTime = nextBeatSec + beatStepSec / 2;
+            const cancelSub = audioEngine.playMetronomeClick('sub', subTime, false);
+            pendingCancels.push({ time: subTime, cancel: cancelSub });
+          }
         }
 
         nextBeatSec += beatStepSec;
@@ -1275,7 +1452,16 @@ export function App() {
       }
       pendingCancels.length = 0;
     };
-  }, [isPlaying, mode, metronomeOn, metronomeSubdivide, effectiveBpm, score.measures, startMeasure]);
+  }, [
+    isPlaying,
+    mode,
+    metronomeOn,
+    metronomeSubdivide,
+    metronomeDropout,
+    effectiveBpm,
+    score.measures,
+    startMeasure,
+  ]);
 
   // Stop if loop range, mode, or active voice filters change while playing
   useEffect(() => {
@@ -1403,8 +1589,16 @@ export function App() {
       const isMidiSounding = (m: number) =>
         pressedMidisRef.current.has(m) || pedalHeldMidisRef.current.has(m);
 
+      const isRhythmTapActive =
+        isPlayingRef.current && modeRef.current === 'rhythm' && rhythmTapOnlyRef.current;
+      const tappedHand: Hand = handFilter !== 'both' ? handFilter : midi < 60 ? 'LH' : 'RH';
+
       if (type === 'noteon') {
-        audioEngine.noteOn(midi, velocity);
+        if (isRhythmTapActive) {
+          audioEngine.playRhythmTapCue(tappedHand, velocity);
+        } else {
+          audioEngine.noteOn(midi, velocity);
+        }
         setLastTouchVel({
           vel: velocity,
           midiVel: Math.round(Math.max(1, Math.min(127, velocity * 127))),
@@ -1424,6 +1618,13 @@ export function App() {
             next.delete(midi);
             return next;
           });
+        }
+
+        // Route live MIDI / virtual key presses directly to Flash Drills when that tab is open
+        if (isFlashDrillActiveRef.current) {
+          const nextSeq = ++flashMidiSeqRef.current;
+          setFlashMidiEvent({ midi, seq: nextSeq });
+          return;
         }
 
         if (!isPlayingRef.current) return;
@@ -1671,7 +1872,15 @@ export function App() {
             const sign = rounded >= 0 ? '+' : '';
             const matchedNote = noteById.get(fb.noteId);
             if (fb.status === 'hit') {
-              setTimedLiveNote({ text: `Perfect (${sign}${rounded}ms)`, tone: 'good' }, 2);
+              setTimedLiveNote(
+                {
+                  text: rhythmTapOnlyRef.current
+                    ? `Tap ${tappedHand} Perfect (${sign}${rounded}ms)`
+                    : `Perfect (${sign}${rounded}ms)`,
+                  tone: 'good',
+                },
+                2,
+              );
               if (matchedNote) {
                 recordSheetNoteMark(matchedNote.measureNumber, matchedNote.beatInMeasure, matchedNote.midi, 'correct');
               }
@@ -1689,32 +1898,38 @@ export function App() {
             }
           } else {
             flashKey(midi, 'wrong');
-            setTimedLiveNote(
-              {
-                text: `Extra/Wrong (${midiToPitchName(midi)})`,
-                tone: 'bad',
-              },
-              2,
-            );
-            // Place a phantom note right at the current rhythmic position on the closest hand's staff
-            const beatNow = currentTimedBeatRef.current;
-            if (beatNow !== null && !inCountInRef.current) {
-              let curM = score.measures.find((m) => m.number === startMeasure) ?? score.measures[0];
-              for (const m of score.measures) {
-                if (m.number < startMeasure || m.number > endMeasure) continue;
-                if (beatNow >= m.startBeat - 1e-4) curM = m;
-                else break;
-              }
-              if (curM) {
-                const beatInM = Math.max(0, beatNow - curM.startBeat);
-                const phantomHand: Hand = handFilter !== 'both' ? handFilter : midi >= 60 ? 'RH' : 'LH';
-                recordSheetPhantom(curM.number, beatInM, midi, phantomHand);
+            if (rhythmTapOnlyRef.current) {
+              setTimedLiveNote({ text: `Extra ${tappedHand} tap`, tone: 'bad' }, 2);
+            } else {
+              setTimedLiveNote(
+                {
+                  text: `Extra/Wrong (${midiToPitchName(midi)})`,
+                  tone: 'bad',
+                },
+                2,
+              );
+              // Place a phantom note right at the current rhythmic position on the closest hand's staff
+              const beatNow = currentTimedBeatRef.current;
+              if (beatNow !== null && !inCountInRef.current) {
+                let curM = score.measures.find((m) => m.number === startMeasure) ?? score.measures[0];
+                for (const m of score.measures) {
+                  if (m.number < startMeasure || m.number > endMeasure) continue;
+                  if (beatNow >= m.startBeat - 1e-4) curM = m;
+                  else break;
+                }
+                if (curM) {
+                  const beatInM = Math.max(0, beatNow - curM.startBeat);
+                  const phantomHand: Hand = handFilter !== 'both' ? handFilter : midi >= 60 ? 'RH' : 'LH';
+                  recordSheetPhantom(curM.number, beatInM, midi, phantomHand);
+                }
               }
             }
           }
         }
       } else {
-        audioEngine.noteOff(midi);
+        if (!isRhythmTapActive) {
+          audioEngine.noteOff(midi);
+        }
         pressedMidisRef.current.delete(midi);
         setPressedMidis((prev) => {
           if (!prev.has(midi)) return prev;
@@ -2041,6 +2256,8 @@ export function App() {
     try {
       const xml = await extractMusicXmlFromFile(file);
       const parsed = parseMusicXml(xml);
+      savedRepertoireRef.current = null;
+      setActiveTraining(null);
       setSelectedStarterId('custom');
       applyScore(parsed);
     } catch (err) {
@@ -2151,6 +2368,53 @@ export function App() {
       setEndMeasure(Math.min(maxMeasureNum, mNum + span - 1));
     }
   };
+
+  // Weakest-Bars Smart Queue: jump straight to lowest-mastery 2-4 bar phrase (+ 1-bar lead-in)
+  const handlePracticeWeakest = useCallback(
+    (weakStart: number, weakEnd: number, reason: string) => {
+      stopPlayback();
+      setStartMeasure(weakStart);
+      setEndMeasure(weakEnd);
+      setCursorPos({ measure: weakStart, beat: 0 });
+      setRampBanner(`Smart Queue: ${reason}`);
+      window.setTimeout(() => setRampBanner(null), 4200);
+    },
+    [stopPlayback],
+  );
+
+  // Guided Mastery Ladder step click: configure hand, mode, and tempo for the chosen milestone
+  const handleSelectLadderStep = useCallback(
+    (stepId: 'lh' | 'rh' | 'wait_both' | 'rhythm_slow' | 'rhythm_target') => {
+      stopPlayback();
+      if (stepId === 'lh') {
+        selectHandFilter('LH');
+        setMode('wait');
+        setRampBanner('Mastery Ladder · Step 1: Left Hand Only in Wait Mode');
+      } else if (stepId === 'rh') {
+        selectHandFilter('RH');
+        setMode('wait');
+        setRampBanner('Mastery Ladder · Step 2: Right Hand Only in Wait Mode');
+      } else if (stepId === 'wait_both') {
+        selectHandFilter('both');
+        setMode('wait');
+        setRampBanner('Mastery Ladder · Step 3: Hands Together in Wait Mode');
+      } else if (stepId === 'rhythm_slow') {
+        selectHandFilter('both');
+        setMode('rhythm');
+        setRhythmTapOnly(false);
+        setTempoPercent(60);
+        setRampBanner('Mastery Ladder · Step 4: Rhythm Mode at 60% Tempo');
+      } else {
+        selectHandFilter('both');
+        setMode('rhythm');
+        setRhythmTapOnly(false);
+        setTempoPercent(90);
+        setRampBanner('Mastery Ladder · Step 5: Rhythm Mode at 90% Target Tempo');
+      }
+      window.setTimeout(() => setRampBanner(null), 3800);
+    },
+    [stopPlayback, selectHandFilter],
+  );
 
   // Structure Explorer occurrence click: loop that occurrence, jump cursor there, and pin sibling highlights
   const handleSelectStructureOccurrence = useCallback(
@@ -2337,7 +2601,11 @@ export function App() {
   const keyRange = KEY_RANGES[keyRangeKey];
 
   const lockPianoRollViewport =
-    showPianoRoll && !showDifficultyDetails && !showStructurePanel && !showMidiMap;
+    showPianoRoll &&
+    !showDifficultyDetails &&
+    !showStructurePanel &&
+    !showMidiMap &&
+    !showTrainingStudio;
 
   return (
     <div className={`app-shell ${lockPianoRollViewport ? 'piano-roll-viewport' : ''}`}>
@@ -2372,6 +2640,8 @@ export function App() {
                 if (parsed.measures.length > 48) {
                   setFocusLoopOnly(true);
                 }
+                savedRepertoireRef.current = null;
+                setActiveTraining(null);
                 applyScore(parsed, found.id);
               } catch (err) {
                 setUploadError(err instanceof Error ? err.message : 'Failed to load score');
@@ -2521,6 +2791,16 @@ export function App() {
 
           <button
             type="button"
+            className={`btn btn-pill training-open-btn ${showTrainingStudio ? 'active' : ''}`}
+            onClick={() => setShowTrainingStudio((v) => !v)}
+            title="Open Training Studio: Key Warm-Up Gym (scales, arpeggios, cadences), Sight-Reading Generator, and MIDI Flash Drills"
+          >
+            <GraduationCap size={14} />
+            <span>Training</span>
+          </button>
+
+          <button
+            type="button"
             className={`btn btn-pill ${showMidiMap || learningAction ? 'active' : ''}`}
             onClick={() => {
               setShowMidiMap((v) => !v);
@@ -2632,6 +2912,63 @@ export function App() {
       )}
 
       {uploadError && <div className="error-banner">{uploadError}</div>}
+      {activeTraining && (
+        <div className="training-active-banner">
+          <span className="training-active-label">
+            <GraduationCap size={14} />{' '}
+            <strong>
+              {activeTraining.kind === 'warmup' ? 'Key Warm-Up' : 'Sight-Reading'}
+            </strong>
+            : {activeTraining.subtitle}
+          </span>
+          <div className="training-active-actions">
+            {activeTraining.kind === 'sightread' && (
+              <button
+                type="button"
+                className="btn btn-pill active"
+                onClick={handleNextUnseenSightRead}
+              >
+                Next Unseen
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-pill"
+              onClick={() => setShowTrainingStudio(true)}
+            >
+              Change Drill
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleReturnToRepertoire}
+            >
+              Return to {activeTraining.originalTitle}
+            </button>
+          </div>
+        </div>
+      )}
+      {showTrainingStudio && (
+        <TrainingStudio
+          activeTab={trainingTab}
+          onTabChange={setTrainingTab}
+          pieceTitle={savedRepertoireRef.current?.score.title ?? score.title}
+          pieceKeyFifths={
+            savedRepertoireRef.current?.score.keySignature.fifths ?? score.keySignature.fifths
+          }
+          pieceIsMinor={
+            savedRepertoireRef.current
+              ? detectIsMinorKey(savedRepertoireRef.current.score)
+              : scoreIsMinor
+          }
+          onLaunchWarmup={(ex, hands) => launchGeneratedExercise('warmup', ex, hands)}
+          onLaunchSightReading={(ex, opts) =>
+            launchGeneratedExercise('sightread', ex, opts.hands, opts)
+          }
+          flashDrillSlot={<FlashDrillsPanel incomingMidiEvent={flashMidiEvent} />}
+          onClose={() => setShowTrainingStudio(false)}
+        />
+      )}
       {rampBanner && (
         <div className="ramp-banner">
           <Sparkles size={15} /> {rampBanner}
@@ -2782,6 +3119,14 @@ export function App() {
           >
             <Flame size={13} /> Auto +5%
           </button>
+          <button
+            type="button"
+            className={`btn btn-pill ${autoWeanHints ? 'active' : ''}`}
+            onClick={() => setAutoWeanHints((v) => !v)}
+            title="Auto-Wean Hints: automatically step keyboard hints down (Always → 55% Fade → Hesitation → Off) after passing loops"
+          >
+            Auto-Wean
+          </button>
         </div>
 
         {/* Metronome / Count-in / Backing */}
@@ -2803,11 +3148,35 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`btn btn-pill ${metronomeDropout ? 'active' : ''}`}
+            onClick={() => {
+              setMetronomeDropout((v) => {
+                const next = !v;
+                if (next) setMetronomeOn(true);
+                return next;
+              });
+            }}
+            title="Drop-Out Metronome: plays 1 bar audible, 1 bar silent so you build rock-solid internal pulse"
+          >
+            Drop-Out
+          </button>
+          <button
+            type="button"
             className={`btn btn-pill ${countInOn ? 'active' : ''}`}
             onClick={() => setCountInOn((v) => !v)}
           >
             Count-in
           </button>
+          {mode === 'rhythm' && (
+            <button
+              type="button"
+              className={`btn btn-pill ${rhythmTapOnly ? 'active' : ''}`}
+              onClick={() => setRhythmTapOnly((v) => !v)}
+              title="Rhythm-Tap Mode: pitch-free rhythm training! Tap ANY key below Middle C for LH (low woodblock) and C4+ for RH (high woodblock) to master hand-independence timing first"
+            >
+              Rhythm Tap
+            </button>
+          )}
           {mode === 'wait' && (
             <button
               type="button"
@@ -3014,6 +3383,36 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`chip ${showRomanNumerals ? 'active' : ''}`}
+            onClick={() => {
+              setShowRomanNumerals((v) => {
+                const next = !v;
+                if (next) setShowChordHints(true);
+                return next;
+              });
+            }}
+            title="Display Roman numeral harmonic function (I, ii⁴₂, V⁶₅, V⁷/V) alongside chord arches"
+          >
+            Roman
+          </button>
+          <button
+            type="button"
+            className={`chip ${lookAheadMode ? 'active' : ''}`}
+            onClick={() => setLookAheadMode((v) => !v)}
+            title="Look-Ahead Trainer: gently dims already-played notes and the active beat column while playing so your eyes stay 1–2 beats ahead"
+          >
+            Look-Ahead
+          </button>
+          <button
+            type="button"
+            className={`chip ${showIntervalTags ? 'active' : ''}`}
+            onClick={() => setShowIntervalTags((v) => !v)}
+            title="Show subtle relative interval leap badges (+3, -5, 8ve) on melodic leaps to train intervallic sight-reading"
+          >
+            Intervals
+          </button>
+          <button
+            type="button"
             className={`chip ${showPianoRoll ? 'active' : ''}`}
             onClick={() => setShowPianoRoll((v) => !v)}
             aria-pressed={showPianoRoll}
@@ -3181,19 +3580,35 @@ export function App() {
               className={`stat-chip score-badge ${lastSummary.passed ? 'passed' : 'retry'}`}
               title={`Hits: ${lastSummary.hitCount}/${lastSummary.expectedCount} | Wrong: ${lastSummary.wrongNoteCount} | Hold: ${lastSummary.holdScore}% (${lastSummary.earlyReleaseCount} cut short · ${lastSummary.overheldCount} held too long)${trackTouch && lastSummary.touchScore !== undefined ? ` | ${lastSummary.touchMode === 'dynamics' ? 'Dynamics' : 'Touch'}: ${lastSummary.touchScore}% (${lastSummary.touchHint})` : ''}${lastSummary.mode === 'rhythm' ? ` | Avg timing: ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms` : ''}`}
             >
-              Last Loop: <strong>{lastSummary.overallScore}%</strong> (Pitch{' '}
-              {lastSummary.pitchAccuracy}% · Hold {lastSummary.holdScore}%
-              {trackTouch && lastSummary.touchScore !== undefined
-                ? ` · ${lastSummary.touchMode === 'dynamics' ? 'Dyn' : 'Touch'} ${lastSummary.touchScore}%`
-                : ''}
-              {lastSummary.mode === 'rhythm'
-                ? ` · Timing ${lastSummary.timingScore}% · ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms`
-                : ''}
-              )
+              {lastSummary.rhythmTapOnly ? (
+                <>
+                  Rhythm Tap: <strong>{lastSummary.overallScore}%</strong> (Hits{' '}
+                  {lastSummary.pitchAccuracy}% · Timing {lastSummary.timingScore}% ·{' '}
+                  {lastSummary.avgOffsetMs >= 0 ? '+' : ''}
+                  {lastSummary.avgOffsetMs}ms)
+                </>
+              ) : (
+                <>
+                  Last Loop: <strong>{lastSummary.overallScore}%</strong> (Pitch{' '}
+                  {lastSummary.pitchAccuracy}% · Hold {lastSummary.holdScore}%
+                  {trackTouch && lastSummary.touchScore !== undefined
+                    ? ` · ${lastSummary.touchMode === 'dynamics' ? 'Dyn' : 'Touch'} ${lastSummary.touchScore}%`
+                    : ''}
+                  {lastSummary.mode === 'rhythm'
+                    ? ` · Timing ${lastSummary.timingScore}% · ${lastSummary.avgOffsetMs >= 0 ? '+' : ''}${lastSummary.avgOffsetMs}ms`
+                    : ''}
+                  )
+                </>
+              )}
             </span>
           )}
         </div>
       </section>
+
+      {/* Post-pass Timing Bias Strip (Rushing vs. Dragging timeline) */}
+      {showTimingBias && lastSummary?.timingPoints && lastSummary.timingPoints.length > 0 && (
+        <TimingBiasStrip summary={lastSummary} onDismiss={() => setShowTimingBias(false)} />
+      )}
 
       {/* Optional Expandable Mathematical Difficulty Breakdown */}
       {showDifficultyDetails && (
@@ -3306,6 +3721,9 @@ export function App() {
           showScoreFingerings={showScoreFingerings}
           showAutoFingering={showAutoFingering}
           showChordHints={showChordHints}
+          showRomanNumerals={showRomanNumerals}
+          lookAheadMode={lookAheadMode}
+          showIntervalTags={showIntervalTags}
           showPianoRoll={showPianoRoll}
           scoreNotes={pianoRollNotes}
           scoreMeasures={score.measures}
@@ -3453,6 +3871,8 @@ export function App() {
           measureTags={structureReport.measureTags}
           showSectionGuides={showStructurePanel}
           onSelectMeasure={handleHeatmapSelect}
+          onPracticeWeakest={handlePracticeWeakest}
+          onSelectLadderStep={handleSelectLadderStep}
         />
         <button
           type="button"

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, X } from 'lucide-react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import { ChordBreakdown, ChordSpan, describeChordSpan } from '../engine/chordAnalyzer';
+import { formatIntervalLeapLabel } from '../engine/flashDrillEngine';
 import {
   BeatXAnchor,
   buildSystemRollBars,
@@ -102,6 +103,9 @@ interface SheetMusicViewerProps {
   showScoreFingerings: boolean;
   showAutoFingering: boolean;
   showChordHints: boolean;
+  showRomanNumerals: boolean;
+  lookAheadMode: boolean;
+  showIntervalTags?: boolean;
   showPianoRoll: boolean;
   scoreNotes: NoteEvent[];
   scoreMeasures: MeasureInfo[];
@@ -891,6 +895,7 @@ function applyChordHintsOverlay(
   container: HTMLDivElement | null,
   chordSpans: ChordSpan[],
   showChordHints: boolean,
+  showRomanNumerals: boolean,
   visibleRange?: { start: number; end: number } | null,
 ): void {
   if (!container) return;
@@ -976,7 +981,8 @@ function applyChordHintsOverlay(
         if (
           el.closest('.clavier-chord-layer') ||
           el.closest('.clavier-phantom-layer') ||
-          el.closest('.clavier-pianoroll-layer')
+          el.closest('.clavier-pianoroll-layer') ||
+          el.closest('.clavier-interval-layer')
         ) {
           return;
         }
@@ -1135,8 +1141,14 @@ function applyChordHintsOverlay(
       const midX = (x1 + x2) / 2;
       const spanW = x2 - x1;
       const isCompact = spanW < 62;
+      const pillText =
+        showRomanNumerals && sp.romanLabel
+          ? isCompact
+            ? sp.romanLabel
+            : `${sp.romanLabel} · ${sp.label}`
+          : sp.label;
       const fontSize = isCompact ? 8.8 : 10;
-      const approxTextW = sp.label.length * (isCompact ? 5.3 : 6.2) + (isCompact ? 8 : 10);
+      const approxTextW = pillText.length * (isCompact ? 5.3 : 6.1) + (isCompact ? 8 : 10);
       const pillW = Math.max(isCompact ? 26 : 30, approxTextW);
       const pillH = isCompact ? 13 : 14.5;
 
@@ -1242,11 +1254,11 @@ function applyChordHintsOverlay(
       label.setAttribute('font-weight', '700');
       label.setAttribute('font-family', 'system-ui, -apple-system, sans-serif');
       label.setAttribute('fill', '#312e81');
-      label.textContent = sp.label;
+      label.textContent = pillText;
       pillGroup.appendChild(label);
 
       const tip = document.createElementNS(SVG_NS, 'title');
-      tip.textContent = `${sp.label} — click to view chord notes`;
+      tip.textContent = `${sp.romanLabel ? `${sp.romanLabel} (${sp.label})` : sp.label} — click to view chord notes`;
       pillGroup.appendChild(tip);
 
       g.appendChild(pillGroup);
@@ -2284,6 +2296,267 @@ function applyPianoRollOverlay(
   return renderedSystems;
 }
 
+/**
+ * Look-Ahead Sight-Reading Trainer: while playing, gently dims already-passed notes and the
+ * currently entered beat column so the player's eyes naturally stay 1–2 beats ahead of their hands.
+ * Runs cleanly on existing VexFlow SVG groups with zero OSMD re-engraving.
+ */
+function applyLookAheadOverlay(
+  osmd: OpenSheetMusicDisplay,
+  container: HTMLDivElement | null,
+  enabled: boolean,
+  isPlaying: boolean,
+  cursorMeasureNumber: number | null,
+  cursorBeatInMeasure: number,
+): void {
+  if (!container) return;
+
+  // Always restore previously dimmed note elements cleanly when disabled or stopped
+  if (!enabled || !isPlaying || cursorMeasureNumber === null) {
+    container.querySelectorAll<SVGElement>('[data-clavier-lookahead-dim="1"]').forEach((el) => {
+      el.style.opacity = '';
+      el.removeAttribute('data-clavier-lookahead-dim');
+    });
+    return;
+  }
+
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        staffEntries?: Array<{
+          relInMeasureTimestamp?: { RealValue?: number };
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return;
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow)) continue;
+    for (const gm of measureRow) {
+      if (!gm || typeof gm.MeasureNumber !== 'number' || !gm.staffEntries) continue;
+      const mNum = gm.MeasureNumber;
+      for (const se of gm.staffEntries) {
+        const beat = (se.relInMeasureTimestamp?.RealValue ?? 0) * 4;
+        // Dim notes already played AND the currently entered beat (training 1-2 beats look-ahead)
+        const shouldDim =
+          mNum < cursorMeasureNumber ||
+          (mNum === cursorMeasureNumber && beat <= cursorBeatInMeasure + 0.04);
+        if (!se.graphicalVoiceEntries) continue;
+        for (const gve of se.graphicalVoiceEntries) {
+          const el =
+            gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+          if (!el) continue;
+          if (shouldDim) {
+            el.style.opacity = '0.18';
+            el.setAttribute('data-clavier-lookahead-dim', '1');
+          } else if (el.getAttribute('data-clavier-lookahead-dim') === '1') {
+            el.style.opacity = '';
+            el.removeAttribute('data-clavier-lookahead-dim');
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Draws subtle relative interval leap callouts (e.g. "+3", "-5", "+8ve") on melodic leaps
+ * >= 3 semitones to build intervallic sight-reading fluency without cluttering stepwise runs.
+ * Lives in `.clavier-interval-layer` so toggling Intervals is instant with zero OSMD re-engraving.
+ */
+function applyIntervalCalloutsOverlay(
+  osmd: OpenSheetMusicDisplay,
+  container: HTMLDivElement | null,
+  showIntervalTags: boolean,
+  visibleRange?: { start: number; end: number } | null,
+): void {
+  if (!container) return;
+  container.querySelectorAll('.clavier-interval-layer').forEach((el) => el.remove());
+  if (!showIntervalTags) return;
+
+  const graphic = osmd.GraphicSheet as unknown as {
+    MeasureList?: Array<
+      Array<{
+        MeasureNumber?: number;
+        staffEntries?: Array<{
+          graphicalVoiceEntries?: Array<{
+            vfStaveNote?: {
+              getSVGElement?: () => SVGElement | null;
+              attrs?: { el?: SVGElement | null };
+            };
+            notes?: Array<{
+              sourceNote?: {
+                Pitch?: { getHalfTone?: () => number };
+                NoteTie?: { StartNote?: unknown };
+                isRest?: () => boolean;
+              };
+              vfnote?: [
+                { getSVGElement?: () => SVGElement | null; attrs?: { el?: SVGElement | null } },
+                number,
+              ];
+            }>;
+          }>;
+        }>;
+      }>
+    >;
+  };
+
+  const measureList = graphic?.MeasureList;
+  if (!Array.isArray(measureList)) return;
+
+  const layerBySvg = new Map<SVGSVGElement, SVGGElement>();
+  const getLayer = (svg: SVGSVGElement): SVGGElement => {
+    let g = layerBySvg.get(svg);
+    if (!g) {
+      g = document.createElementNS(SVG_NS, 'g');
+      g.setAttribute('class', 'clavier-interval-layer');
+      g.setAttribute('pointer-events', 'none');
+      svg.appendChild(g);
+      layerBySvg.set(svg, g);
+    }
+    return g;
+  };
+
+  // Track previous melodic anchor pitch per staff index (0 = RH top voice, 1 = LH bass voice)
+  const prevMidiByStaff = new Map<number, number>();
+  const placedBoxesBySvg = new Map<
+    SVGSVGElement,
+    Array<{ x1: number; y1: number; x2: number; y2: number }>
+  >();
+
+  for (const measureRow of measureList) {
+    if (!Array.isArray(measureRow)) continue;
+    for (let staffIdx = 0; staffIdx < measureRow.length; staffIdx++) {
+      const gm = measureRow[staffIdx];
+      if (!gm || typeof gm.MeasureNumber !== 'number' || !gm.staffEntries) continue;
+      if (visibleRange && (gm.MeasureNumber < visibleRange.start || gm.MeasureNumber > visibleRange.end)) {
+        continue;
+      }
+
+      const isUpperStaff = staffIdx === 0;
+      for (const se of gm.staffEntries) {
+        if (!se.graphicalVoiceEntries) continue;
+
+        // Collect all sounding noteheads at this beat on this staff; track the outer melody line
+        // (highest note on treble staff, lowest note on bass staff) to keep callouts uncluttered
+        let chosen: {
+          midi: number;
+          svg: SVGSVGElement;
+          cx: number;
+          topY: number;
+          bottomY: number;
+        } | null = null;
+
+        for (const gve of se.graphicalVoiceEntries) {
+          const gveEl =
+            gve?.vfStaveNote?.getSVGElement?.() ?? gve?.vfStaveNote?.attrs?.el ?? null;
+          if (!gve.notes) continue;
+          for (const gNote of gve.notes) {
+            if (gNote.sourceNote?.isRest?.()) continue;
+            // Skip tied continuations
+            const tieStart = gNote.sourceNote?.NoteTie?.StartNote;
+            if (tieStart && tieStart !== gNote.sourceNote) continue;
+            const halfTone = gNote.sourceNote?.Pitch?.getHalfTone?.();
+            if (typeof halfTone !== 'number') continue;
+            const midi = halfTone + 12;
+
+            const vfTuple = gNote.vfnote;
+            const noteSvg =
+              vfTuple?.[0]?.getSVGElement?.() ?? vfTuple?.[0]?.attrs?.el ?? gveEl;
+            const keyIndex = vfTuple?.[1] ?? 0;
+            const ownerSvg = noteSvg?.ownerSVGElement ?? null;
+            if (!noteSvg || !ownerSvg) continue;
+
+            const heads = noteSvg.querySelectorAll('.vf-notehead');
+            const headEl = heads[keyIndex] ?? heads[0];
+            if (!headEl) continue;
+
+            let bb: DOMRect;
+            try {
+              bb = (headEl as SVGGraphicsElement).getBBox();
+            } catch {
+              continue;
+            }
+            if (bb.width <= 0) continue;
+
+            if (
+              !chosen ||
+              (isUpperStaff ? midi > chosen.midi : midi < chosen.midi)
+            ) {
+              chosen = {
+                midi,
+                svg: ownerSvg,
+                cx: bb.x + bb.width / 2,
+                topY: bb.y,
+                bottomY: bb.y + bb.height,
+              };
+            }
+          }
+        }
+
+        if (!chosen) continue;
+        const prevMidi = prevMidiByStaff.get(staffIdx);
+        prevMidiByStaff.set(staffIdx, chosen.midi);
+
+        if (prevMidi === undefined) continue;
+        const delta = chosen.midi - prevMidi;
+        const label = formatIntervalLeapLabel(delta);
+        if (!label) continue;
+
+        const w = Math.max(17, label.length * 5.2 + 5);
+        const h = 11.5;
+        const bx = chosen.cx - w / 2;
+        const by = delta > 0 ? chosen.topY - h - 3 : chosen.bottomY + 3;
+
+        let placed = placedBoxesBySvg.get(chosen.svg);
+        if (!placed) {
+          placed = [];
+          placedBoxesBySvg.set(chosen.svg, placed);
+        }
+        // Skip if colliding tightly with an immediately preceding callout badge
+        const overlaps = placed.some(
+          (p) => bx < p.x2 + 1.5 && bx + w > p.x1 - 1.5 && by < p.y2 + 1 && by + h > p.y1 - 1,
+        );
+        if (overlaps) continue;
+        placed.push({ x1: bx, y1: by, x2: bx + w, y2: by + h });
+
+        const layer = getLayer(chosen.svg);
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        rect.setAttribute('x', bx.toFixed(1));
+        rect.setAttribute('y', by.toFixed(1));
+        rect.setAttribute('width', w.toFixed(1));
+        rect.setAttribute('height', h.toFixed(1));
+        rect.setAttribute('rx', '3');
+        rect.setAttribute('fill', delta > 0 ? 'rgba(224, 242, 254, 0.92)' : 'rgba(243, 232, 255, 0.92)');
+        rect.setAttribute('stroke', delta > 0 ? '#0284c7' : '#7c3aed');
+        rect.setAttribute('stroke-width', '0.75');
+        layer.appendChild(rect);
+
+        const text = document.createElementNS(SVG_NS, 'text');
+        text.setAttribute('x', chosen.cx.toFixed(1));
+        text.setAttribute('y', (by + h - 2.6).toFixed(1));
+        text.setAttribute('text-anchor', 'middle');
+        text.setAttribute('font-size', '8.2');
+        text.setAttribute('font-weight', '700');
+        text.setAttribute('font-family', 'Inter, system-ui, sans-serif');
+        text.setAttribute('fill', delta > 0 ? '#0369a1' : '#6d28d9');
+        text.textContent = label;
+        layer.appendChild(text);
+      }
+    }
+  }
+}
+
 export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   xmlText,
   startMeasure,
@@ -2292,6 +2565,9 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   showScoreFingerings,
   showAutoFingering,
   showChordHints,
+  showRomanNumerals,
+  lookAheadMode,
+  showIntervalTags = false,
   showPianoRoll,
   scoreNotes,
   scoreMeasures,
@@ -2306,6 +2582,7 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   zoom,
   cursorMeasureNumber,
   cursorBeatInMeasure,
+  isPlaying,
   onSeekToPosition,
 }) => {
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -2333,6 +2610,10 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
   keyFifthsRef.current = keyFifths;
   const showChordHintsRef = useRef(showChordHints);
   showChordHintsRef.current = showChordHints;
+  const showRomanNumeralsRef = useRef(showRomanNumerals);
+  showRomanNumeralsRef.current = showRomanNumerals;
+  const showIntervalTagsRef = useRef(showIntervalTags);
+  showIntervalTagsRef.current = showIntervalTags;
   const showPianoRollRef = useRef(showPianoRoll);
   showPianoRollRef.current = showPianoRoll;
   const scoreNotesRef = useRef(scoreNotes);
@@ -2500,6 +2781,13 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
             container,
             chordSpansRef.current,
             showChordHintsRef.current,
+            showRomanNumeralsRef.current,
+            visRange,
+          );
+          applyIntervalCalloutsOverlay(
+            osmd,
+            container,
+            showIntervalTagsRef.current,
             visRange,
           );
           applyPatternHighlightOverlay(
@@ -2766,9 +3054,36 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
       containerRef.current,
       chordSpans,
       showChordHints,
+      showRomanNumerals,
       focusLoopOnly ? { start: startMeasure, end: endMeasure } : null,
     );
-  }, [chordSpans, showChordHints, focusLoopOnly, startMeasure, endMeasure, loading]);
+  }, [chordSpans, showChordHints, showRomanNumerals, focusLoopOnly, startMeasure, endMeasure, loading]);
+
+  // Apply Look-Ahead sight-reading veil (dims already-played notes & current beat while playing)
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (!osmd || !isReadyRef.current) return;
+    applyLookAheadOverlay(
+      osmd,
+      containerRef.current,
+      lookAheadMode,
+      isPlaying,
+      cursorMeasureNumber,
+      cursorBeatInMeasure,
+    );
+  }, [lookAheadMode, isPlaying, cursorMeasureNumber, cursorBeatInMeasure, loading]);
+
+  // Apply Interval Leap Callout badges (+3, -5, +8ve) without re-engraving OSMD
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    if (!osmd || !isReadyRef.current) return;
+    applyIntervalCalloutsOverlay(
+      osmd,
+      containerRef.current,
+      showIntervalTags,
+      focusLoopOnly ? { start: startMeasure, end: endMeasure } : null,
+    );
+  }, [showIntervalTags, focusLoopOnly, startMeasure, endMeasure, loading]);
 
   // Apply pattern/section highlight wash without re-engraving OSMD
   useEffect(() => {
@@ -2938,7 +3253,11 @@ export const SheetMusicViewer: React.FC<SheetMusicViewerProps> = ({
         >
           <div className="chord-pop-header">
             <div>
-              <strong className="chord-pop-symbol">{activeChordPopover.breakdown.label}</strong>
+              <strong className="chord-pop-symbol">
+                {activeChordPopover.breakdown.romanLabel
+                  ? `${activeChordPopover.breakdown.romanLabel} · ${activeChordPopover.breakdown.label}`
+                  : activeChordPopover.breakdown.label}
+              </strong>
               <span className="chord-pop-fullname">{activeChordPopover.breakdown.fullName}</span>
             </div>
             <div className="chord-pop-actions">

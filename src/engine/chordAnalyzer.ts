@@ -21,6 +21,8 @@ export interface ChordSpan {
   endBeatInMeasure: number;
   /** Spelled-out readable chord hint, e.g. "C maj", "D min7/C", "G7/B", "F♯ dim7/G" */
   label: string;
+  /** Functional Roman numeral relative to the piece's key, e.g. "I", "ii⁴₂", "V⁶₅", "V⁷/V" */
+  romanLabel?: string;
   rootPc: number;
   bassPc: number;
   quality: ChordQuality;
@@ -547,11 +549,170 @@ export interface ChordToneInfo {
 
 export interface ChordBreakdown {
   label: string;
+  romanLabel?: string;
   fullName: string;
   tones: ChordToneInfo[];
   bassNote: { pc: number; name: string; isPedal: boolean; inversionLabel: string } | null;
   /** Canonical close-position MIDI notes (around C4) for optional audio preview */
   previewMidis: number[];
+}
+
+/** Major tonic pitch class (0..11) for a key signature in -7..+7 fifths */
+export function majorTonicPcFromFifths(fifths: number): number {
+  return (((fifths * 7) % 12) + 12) % 12;
+}
+
+/**
+ * Heuristically determines whether a score is in the relative minor key of its key signature
+ * by checking its title, final/opening bass notes, and raised harmonic-minor leading-tone frequency.
+ */
+export function detectIsMinorKey(score: ParsedScore): boolean {
+  const titleAndKey = `${score.title} ${score.keySignature.label}`.toLowerCase();
+  if (/\bminor\b|\bmin\b/.test(titleAndKey) && !/\bmajor\b/.test(score.title.toLowerCase())) {
+    return true;
+  }
+  if (/\bmajor\b/.test(score.title.toLowerCase())) {
+    return false;
+  }
+
+  const majorTonic = majorTonicPcFromFifths(score.keySignature.fifths);
+  const minorTonic = (majorTonic + 9) % 12;
+  const minorLeading = (minorTonic + 11) % 12;
+
+  const playable = score.notes.filter((n) => !n.isTiedContinuation);
+  if (playable.length === 0) return false;
+
+  // Check lowest sounding bass note in final bar and first bar
+  const lastM = score.measures[score.measures.length - 1]?.number ?? 1;
+  const finalBass = playable
+    .filter((n) => n.measureNumber === lastM)
+    .sort((a, b) => a.midi - b.midi)[0];
+  const firstBass = playable
+    .filter((n) => n.measureNumber === (score.measures[0]?.number ?? 1))
+    .sort((a, b) => a.midi - b.midi)[0];
+
+  let minorScore = 0;
+  let majorScore = 0;
+  if (finalBass) {
+    const pc = ((finalBass.midi % 12) + 12) % 12;
+    if (pc === minorTonic) minorScore += 3;
+    else if (pc === majorTonic) majorScore += 3;
+  }
+  if (firstBass) {
+    const pc = ((firstBass.midi % 12) + 12) % 12;
+    if (pc === minorTonic) minorScore += 1.5;
+    else if (pc === majorTonic) majorScore += 1.5;
+  }
+
+  let leadingCount = 0;
+  for (const n of playable) {
+    if (((n.midi % 12) + 12) % 12 === minorLeading) leadingCount++;
+  }
+  if (leadingCount / playable.length >= 0.025) minorScore += 1.5;
+
+  return minorScore > majorScore;
+}
+
+const MAJOR_ROMAN_BY_SEMITONE: Record<number, string> = {
+  0: 'I',
+  1: '♭II',
+  2: 'II',
+  3: '♭III',
+  4: 'III',
+  5: 'IV',
+  6: '♯IV',
+  7: 'V',
+  8: '♭VI',
+  9: 'VI',
+  10: '♭VII',
+  11: 'VII',
+};
+
+const MINOR_ROMAN_BY_SEMITONE: Record<number, string> = {
+  0: 'I',
+  1: '♭II',
+  2: 'II',
+  3: 'III',
+  4: '♯III',
+  5: 'IV',
+  6: '♯IV',
+  7: 'V',
+  8: 'VI',
+  9: '♯VI',
+  10: 'VII',
+  11: 'vii',
+};
+
+/**
+ * Computes a clean classical Roman numeral (with figured-bass inversion & secondary dominant
+ * notation when applicable, e.g. `I`, `ii⁴₂`, `V⁶₅`, `vii°⁷`, `V⁷/V`).
+ */
+export function formatRomanNumeral(
+  span: Pick<ChordSpan, 'rootPc' | 'bassPc' | 'quality'>,
+  keyFifths: number,
+  isMinor: boolean,
+): string {
+  const majorTonic = majorTonicPcFromFifths(keyFifths);
+  const tonicPc = isMinor ? (majorTonic + 9) % 12 : majorTonic;
+  const rel = (((span.rootPc - tonicPc) % 12) + 12) % 12;
+  const isSeventh =
+    span.quality === 'dom7' ||
+    span.quality === 'min7' ||
+    span.quality === 'maj7' ||
+    span.quality === 'dim7' ||
+    span.quality === 'm7b5' ||
+    span.quality === '7sus4';
+
+  const isLower =
+    span.quality === 'min' ||
+    span.quality === 'min7' ||
+    span.quality === 'dim' ||
+    span.quality === 'dim7' ||
+    span.quality === 'm7b5';
+
+  // Detect common secondary dominants (e.g. D7 -> V7/V in C major, A7 -> V7/ii, E7 -> V7/vi)
+  let secondaryTarget: string | null = null;
+  if (span.quality === 'dom7' && rel !== 7) {
+    const resolvedRel = (rel + 5) % 12; // down a fifth
+    const diatonicTargetsMajor: Record<number, string> = { 2: 'ii', 4: 'iii', 5: 'IV', 7: 'V', 9: 'vi' };
+    const diatonicTargetsMinor: Record<number, string> = { 3: 'III', 5: 'iv', 7: 'V', 8: 'VI', 10: 'VII' };
+    secondaryTarget = (isMinor ? diatonicTargetsMinor : diatonicTargetsMajor)[resolvedRel] ?? null;
+  }
+
+  let base = secondaryTarget
+    ? 'V'
+    : (isMinor ? MINOR_ROMAN_BY_SEMITONE : MAJOR_ROMAN_BY_SEMITONE)[rel] ?? 'I';
+  if (!secondaryTarget) {
+    base = isLower ? base.toLowerCase() : base.toUpperCase();
+  }
+
+  // Quality symbol
+  let qualSym = '';
+  if (span.quality === 'dim' || span.quality === 'dim7') qualSym = '°';
+  else if (span.quality === 'm7b5') qualSym = 'ø';
+  else if (span.quality === 'aug') qualSym = '+';
+  else if (span.quality === 'maj7') qualSym = 'M';
+
+  // Inversion figured-bass superscript
+  const meta = QUALITY_META[span.quality];
+  const bassRel = (((span.bassPc - span.rootPc) % 12) + 12) % 12;
+  const toneIdx = meta.intervals.indexOf(bassRel);
+  let fig = '';
+  if (isSeventh) {
+    if (toneIdx <= 0) fig = '⁷';
+    else if (toneIdx === 1) fig = '⁶₅';
+    else if (toneIdx === 2) fig = '⁴₃';
+    else if (toneIdx === 3) fig = '⁴₂';
+    else fig = '⁷';
+  } else {
+    if (toneIdx === 1) fig = '⁶';
+    else if (toneIdx === 2) fig = '⁶₄';
+  }
+
+  const susTag = span.quality === 'sus4' || span.quality === '7sus4' ? 'sus4' : '';
+  return secondaryTarget
+    ? `${base}${fig}/${secondaryTarget}`
+    : `${base}${qualSym}${fig}${susTag}`;
 }
 
 const QUALITY_META: Record<
@@ -617,6 +778,7 @@ export function describeChordSpan(span: ChordSpan, keyFifths: number): ChordBrea
 
   return {
     label: span.label,
+    romanLabel: span.romanLabel,
     fullName: `${rootName} ${meta.fullName}`,
     tones,
     bassNote,
@@ -631,6 +793,7 @@ export function describeChordSpan(span: ChordSpan, keyFifths: number): ChordBrea
 export function analyzeScoreChords(score: ParsedScore): ChordSpan[] {
   const spans: ChordSpan[] = [];
   if (!score.measures.length || !score.notes.length) return spans;
+  const isMinor = detectIsMinorKey(score);
 
   const toSpan = (
     m: MeasureInfo,
@@ -642,6 +805,11 @@ export function analyzeScoreChords(score: ParsedScore): ChordSpan[] {
     startBeatInMeasure: start,
     endBeatInMeasure: end,
     label: match.label,
+    romanLabel: formatRomanNumeral(
+      { rootPc: match.rootPc, bassPc: match.bassPc, quality: match.quality },
+      m.keyFifths,
+      isMinor,
+    ),
     rootPc: match.rootPc,
     bassPc: match.bassPc,
     quality: match.quality,

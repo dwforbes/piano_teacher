@@ -1,9 +1,11 @@
 import {
   Hand,
+  HandFilter,
   LoopAttemptSummary,
   NoteEvent,
   NoteHitFeedback,
   PracticeMode,
+  TimingBiasPoint,
 } from '../types/music';
 
 export interface ExpectedTimedNote {
@@ -237,6 +239,9 @@ export class RhythmScoringSession {
   private endMeasure: number;
   private tempoPercent: number;
   private bpm: number;
+  private rhythmTapOnly: boolean;
+  private handFilter: HandFilter;
+  private splitMidi: number;
 
   constructor(params: {
     notes: NoteEvent[];
@@ -247,6 +252,10 @@ export class RhythmScoringSession {
     endMeasure: number;
     /** Optional beat -> seconds converter for pieces with mid-piece tempo changes */
     beatToSeconds?: (beat: number) => number;
+    /** Pitch-free Rhythm-Tap Mode: any LH/RH key matches expected hand onsets */
+    rhythmTapOnly?: boolean;
+    handFilter?: HandFilter;
+    splitMidi?: number;
   }) {
     const msPerBeat = 60000 / params.bpm;
     this.window = getTimingWindow(params.tempoPercent, params.bpm);
@@ -254,6 +263,9 @@ export class RhythmScoringSession {
     this.endMeasure = params.endMeasure;
     this.tempoPercent = params.tempoPercent;
     this.bpm = params.bpm;
+    this.rhythmTapOnly = Boolean(params.rhythmTapOnly);
+    this.handFilter = params.handFilter ?? 'both';
+    this.splitMidi = params.splitMidi ?? 60;
 
     this.expected = params.notes
       .filter((n) => !n.isTiedContinuation)
@@ -313,9 +325,21 @@ export class RhythmScoringSession {
     let bestCandidate: ExpectedTimedNote | null = null;
     let bestAbsDiff = Infinity;
 
+    const tappedHand: Hand | null = this.rhythmTapOnly
+      ? this.handFilter !== 'both'
+        ? this.handFilter
+        : midi < this.splitMidi
+          ? 'LH'
+          : 'RH'
+      : null;
+
     for (const item of this.expected) {
       if (item.matched) continue;
-      if (item.note.midi !== midi) continue;
+      if (this.rhythmTapOnly) {
+        if (tappedHand && item.note.hand !== tappedHand) continue;
+      } else if (item.note.midi !== midi) {
+        continue;
+      }
       const diff = elapsedMs - item.expectedTimeMs;
       const absDiff = Math.abs(diff);
       if (absDiff <= this.window.maxWindowMs && absDiff < bestAbsDiff) {
@@ -343,9 +367,28 @@ export class RhythmScoringSession {
     bestCandidate.offsetMs = offsetMs;
     bestCandidate.status = status;
 
+    // In pitch-free Rhythm-Tap Mode, one tap satisfies all simultaneous chord notes in the same hand
+    if (this.rhythmTapOnly) {
+      for (const item of this.expected) {
+        if (
+          !item.matched &&
+          item.note.hand === bestCandidate.note.hand &&
+          Math.abs(item.expectedTimeMs - bestCandidate.expectedTimeMs) <= 25
+        ) {
+          item.matched = true;
+          item.hitTimeMs = elapsedMs;
+          item.offsetMs = offsetMs;
+          item.status = status;
+          if (bestCandidate.hitVelocity !== undefined) {
+            item.hitVelocity = bestCandidate.hitVelocity;
+          }
+        }
+      }
+    }
+
     return {
       noteId: bestCandidate.note.id,
-      midi,
+      midi: bestCandidate.note.midi,
       status,
       offsetMs,
     };
@@ -531,9 +574,21 @@ export class RhythmScoringSession {
 
     const touchEval = computeTouchScore(velocitySamples);
 
+    const timingPoints: TimingBiasPoint[] = this.expected
+      .slice()
+      .sort((a, b) => a.expectedTimeMs - b.expectedTimeMs)
+      .map((item) => ({
+        measureNumber: item.note.measureNumber,
+        beatInMeasure: item.note.beatInMeasure,
+        offsetMs: item.matched && item.offsetMs !== undefined ? Math.round(item.offsetMs) : 0,
+        hand: item.note.hand,
+        status: item.status ?? (item.matched ? 'hit' : 'missed'),
+      }));
+
     return {
       timestamp: Date.now(),
       mode: 'rhythm',
+      rhythmTapOnly: this.rhythmTapOnly || undefined,
       startMeasure: this.startMeasure,
       endMeasure: this.endMeasure,
       tempoPercent: this.tempoPercent,
@@ -555,6 +610,7 @@ export class RhythmScoringSession {
       meanAbsOffsetMs,
       passed: overallScore >= passThreshold,
       measureScores,
+      timingPoints,
     };
   }
 }

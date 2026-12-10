@@ -1,6 +1,11 @@
 import React, { useMemo } from 'react';
+import { Target } from 'lucide-react';
 import { MeasureInfo, ScoreProgress } from '../types/music';
-import { computeMeasureMasteryPercent } from '../engine/progressStore';
+import {
+  computeMeasureMasteryPercent,
+  computePhraseLadderState,
+  selectWeakestPhrase,
+} from '../engine/progressStore';
 import { MeasureSectionTag, RecurringPattern } from '../engine/structureAnalyzer';
 
 interface MasteryHeatmapProps {
@@ -13,6 +18,8 @@ interface MasteryHeatmapProps {
   measureTags?: Record<number, MeasureSectionTag>;
   showSectionGuides?: boolean;
   onSelectMeasure: (measureNumber: number, extendRange: boolean) => void;
+  onPracticeWeakest?: (startMeasure: number, endMeasure: number, reason: string) => void;
+  onSelectLadderStep?: (stepId: 'lh' | 'rh' | 'wait_both' | 'rhythm_slow' | 'rhythm_target') => void;
 }
 
 function masteryToColor(pct: number): string {
@@ -33,7 +40,17 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
   measureTags,
   showSectionGuides = false,
   onSelectMeasure,
+  onPracticeWeakest,
+  onSelectLadderStep,
 }) => {
+  const weakestRec = useMemo(
+    () => selectWeakestPhrase(measures, progress, 3),
+    [measures, progress],
+  );
+  const ladder = useMemo(
+    () => computePhraseLadderState(measures, progress, startMeasure, endMeasure),
+    [measures, progress, startMeasure, endMeasure],
+  );
   // Fast lookup: measureNumber -> occurrence index (0 = 1st, 1+ = repeat) for the active highlighted pattern
   const highlightMap = useMemo(() => {
     const map = new Map<number, { color: string; tag: string; occIndex: number; title: string }>();
@@ -68,11 +85,50 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
             </span>
           )}
         </span>
-        <div className="heatmap-legend">
-          <span><i style={{ background: '#1e293b' }} /> Unplayed</span>
-          <span><i style={{ background: '#b45309' }} /> Learning</span>
-          <span><i style={{ background: '#0d9488' }} /> Solid</span>
-          <span><i style={{ background: '#16a34a' }} /> Mastered</span>
+        <div className="heatmap-actions-row">
+          {weakestRec && onPracticeWeakest && (
+            <button
+              type="button"
+              className="chip weakest-bars-btn"
+              onClick={() =>
+                onPracticeWeakest(
+                  weakestRec.startMeasure,
+                  weakestRec.endMeasure,
+                  weakestRec.reason,
+                )
+              }
+              title={weakestRec.reason}
+            >
+              <Target size={12} /> Weakest Bars (mm.{weakestRec.startMeasure}–{weakestRec.endMeasure})
+            </button>
+          )}
+          {ladder.steps.length > 0 && (
+            <div className="mastery-ladder" title="Guided Mastery Ladder for the active loop (click a step to configure)">
+              <span className="muted small">Ladder:</span>
+              {ladder.steps.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  className={`ladder-step ${st.done ? 'is-done' : ''} ${st.active ? 'is-next' : ''}`}
+                  title={st.hint}
+                  onClick={() =>
+                    onSelectLadderStep?.(
+                      st.id as 'lh' | 'rh' | 'wait_both' | 'rhythm_slow' | 'rhythm_target',
+                    )
+                  }
+                >
+                  {st.done ? '✓ ' : ''}
+                  {st.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="heatmap-legend">
+            <span><i style={{ background: '#1e293b' }} /> Unplayed</span>
+            <span><i style={{ background: '#b45309' }} /> Learning</span>
+            <span><i style={{ background: '#0d9488' }} /> Solid</span>
+            <span><i style={{ background: '#16a34a' }} /> Mastered</span>
+          </div>
         </div>
       </div>
       <div className="heatmap-grid">
