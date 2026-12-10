@@ -1,4 +1,5 @@
 import {
+  ColdRunRecord,
   LoopAttemptSummary,
   MasteryLadderStage,
   MeasureInfo,
@@ -74,7 +75,84 @@ export function clearScoreProgress(scoreId: string): ScoreProgress {
   } catch {
     // ignore
   }
-  return { scoreId, measures: {} };
+  return { scoreId, measures: {}, coldRuns: [] };
+}
+
+/**
+ * Records a full-piece hint-free Cold Run readiness attempt on the piece's saved progress.
+ */
+export function recordColdRun(scoreId: string, record: ColdRunRecord): ScoreProgress {
+  const progress = loadScoreProgress(scoreId);
+  const existing = Array.isArray(progress.coldRuns) ? progress.coldRuns : [];
+  progress.coldRuns = [record, ...existing].slice(0, 20);
+  try {
+    localStorage.setItem(STORAGE_PREFIX + scoreId, JSON.stringify(progress));
+  } catch {
+    // ignore quota errors
+  }
+  return progress;
+}
+
+export interface MeasureFreshness {
+  daysSince: number;
+  freshness: number; // 0..1 (1 = practiced within 3 days)
+  isReviewDue: boolean;
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Spaced-repetition retention curve for a practiced measure:
+ * - 0..3 days: full freshness (1.0)
+ * - 3..7 days: gentle decay (1.0 -> 0.6)
+ * - 7+ days on solid/mastered bars (>=65%): flagged as `isReviewDue`
+ */
+export function computeMeasureFreshness(
+  m?: MeasureMastery,
+  nowMs: number = Date.now(),
+): MeasureFreshness {
+  if (!m || m.attempts === 0 || !m.lastPracticedAt) {
+    return { daysSince: 0, freshness: 1, isReviewDue: false };
+  }
+  const daysSince = Math.max(0, (nowMs - m.lastPracticedAt) / DAY_MS);
+  const mastery = computeMeasureMasteryPercent(m);
+  if (daysSince <= 3) {
+    return { daysSince, freshness: 1, isReviewDue: false };
+  }
+  const freshness = Math.max(0.25, 1 - (daysSince - 3) * 0.08);
+  const isReviewDue = mastery >= 65 && daysSince >= 7;
+  return { daysSince, freshness, isReviewDue };
+}
+
+/**
+ * Finds the oldest "Review Due" phrase (2–4 bars) whose mastered bars haven't been refreshed in 7+ days.
+ */
+export function selectReviewDuePhrase(
+  measures: MeasureInfo[],
+  progress: ScoreProgress,
+  nowMs: number = Date.now(),
+  windowBars = 4,
+): { startMeasure: number; endMeasure: number; oldestDays: number; count: number } | null {
+  const dueBars = measures
+    .map((m) => {
+      const f = computeMeasureFreshness(progress.measures[m.number], nowMs);
+      return f.isReviewDue ? { mNum: m.number, daysSince: f.daysSince } : null;
+    })
+    .filter((x): x is { mNum: number; daysSince: number } => x !== null);
+
+  if (dueBars.length === 0) return null;
+  dueBars.sort((a, b) => b.daysSince - a.daysSince || a.mNum - b.mNum);
+  const anchor = dueBars[0];
+  const firstNum = measures[0]?.number ?? 1;
+  const lastNum = measures[measures.length - 1]?.number ?? anchor.mNum;
+  const startMeasure = Math.max(firstNum, anchor.mNum > firstNum ? anchor.mNum - 1 : anchor.mNum);
+  const endMeasure = Math.min(lastNum, startMeasure + windowBars - 1);
+  return {
+    startMeasure,
+    endMeasure,
+    oldestDays: Math.floor(anchor.daysSince),
+    count: dueBars.length,
+  };
 }
 
 /**

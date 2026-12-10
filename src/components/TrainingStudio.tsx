@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Dumbbell, Shuffle, Sparkles, X, Zap } from 'lucide-react';
+import { BookOpen, Calendar, Dumbbell, GitCompareArrows, Layers, Shuffle, Sparkles, X, Zap } from 'lucide-react';
 import { HandFilter } from '../types/music';
 import {
   GeneratedExercise,
@@ -15,7 +15,7 @@ import {
   getKeyDisplayLabel,
 } from '../engine/exerciseGenerator';
 
-export type TrainingTab = 'warmup' | 'sightread' | 'flash';
+export type TrainingTab = 'daily' | 'warmup' | 'sightread' | 'flash' | 'voice_leading' | 'independence';
 
 interface TrainingStudioProps {
   activeTab: TrainingTab;
@@ -28,7 +28,10 @@ interface TrainingStudioProps {
     exercise: GeneratedExercise,
     opts: SightReadingOptions,
   ) => void;
+  dailySessionSlot?: React.ReactNode;
   flashDrillSlot?: React.ReactNode;
+  voiceLeadingSlot?: React.ReactNode;
+  independenceSlot?: React.ReactNode;
   onClose: () => void;
 }
 
@@ -47,7 +50,10 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
   pieceIsMinor,
   onLaunchWarmup,
   onLaunchSightReading,
+  dailySessionSlot,
   flashDrillSlot,
+  voiceLeadingSlot,
+  independenceSlot,
   onClose,
 }) => {
   // ---- Key Warm-Up state ----
@@ -111,6 +117,17 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     <section className="training-studio-panel" aria-label="Piano Training Studio">
       <div className="training-studio-header">
         <div className="training-studio-tabs" role="tablist">
+          {dailySessionSlot && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'daily'}
+              className={`training-tab-btn ${activeTab === 'daily' ? 'active' : ''}`}
+              onClick={() => onTabChange('daily')}
+            >
+              <Calendar size={14} /> Daily Session
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -118,7 +135,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
             className={`training-tab-btn ${activeTab === 'warmup' ? 'active' : ''}`}
             onClick={() => onTabChange('warmup')}
           >
-            <Dumbbell size={14} /> Key Warm-Up Gym
+            <Dumbbell size={14} /> Key Warm-Up
           </button>
           <button
             type="button"
@@ -127,7 +144,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
             className={`training-tab-btn ${activeTab === 'sightread' ? 'active' : ''}`}
             onClick={() => onTabChange('sightread')}
           >
-            <BookOpen size={14} /> Sight-Reading Generator
+            <BookOpen size={14} /> Sight-Reading
           </button>
           <button
             type="button"
@@ -136,8 +153,28 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
             className={`training-tab-btn ${activeTab === 'flash' ? 'active' : ''}`}
             onClick={() => onTabChange('flash')}
           >
-            <Zap size={14} /> Flash Drills (MIDI)
+            <Zap size={14} /> Flash Drills
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'voice_leading'}
+            className={`training-tab-btn ${activeTab === 'voice_leading' ? 'active' : ''}`}
+            onClick={() => onTabChange('voice_leading')}
+          >
+            <Layers size={14} /> Voice Leading
+          </button>
+          {independenceSlot && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'independence'}
+              className={`training-tab-btn ${activeTab === 'independence' ? 'active' : ''}`}
+              onClick={() => onTabChange('independence')}
+            >
+              <GitCompareArrows size={14} /> Independence
+            </button>
+          )}
         </div>
 
         <button
@@ -149,6 +186,11 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
           <X size={14} /> Close
         </button>
       </div>
+
+      {/* TAB 0: DAILY SESSION PLANNER */}
+      {activeTab === 'daily' && dailySessionSlot && (
+        <div className="training-tab-body">{dailySessionSlot}</div>
+      )}
 
       {/* TAB 1: KEY WARM-UP GYM */}
       {activeTab === 'warmup' && (
@@ -409,6 +451,20 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
             <div className="muted small">Loading MIDI Flash Drills…</div>
           )}
         </div>
+      )}
+
+      {/* TAB 4: CHORD VOICE-LEADING LAB */}
+      {activeTab === 'voice_leading' && (
+        <div className="training-tab-body">
+          {voiceLeadingSlot ?? (
+            <div className="muted small">Loading Voice-Leading Lab…</div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 5: HAND INDEPENDENCE LAB */}
+      {activeTab === 'independence' && independenceSlot && (
+        <div className="training-tab-body">{independenceSlot}</div>
       )}
     </section>
   );

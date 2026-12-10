@@ -16,7 +16,33 @@ import {
   detectIsMinorKey,
   formatRomanNumeral,
 } from '../chordAnalyzer';
-import { computePhraseLadderState, selectWeakestPhrase } from '../progressStore';
+import {
+  computeMeasureFreshness,
+  computePhraseLadderState,
+  selectReviewDuePhrase,
+  selectWeakestPhrase,
+} from '../progressStore';
+import { buildRecordedTakeNotes } from '../takePlayer';
+import { evaluatePedalTimeline } from '../pedalAnalyzer';
+import {
+  getLedgerLinePositions,
+  getSlowestStaffNotes,
+  getStaffNotePool,
+  pickNextStaffTarget,
+  recordStaffReaction,
+} from '../staffSpeedDrill';
+import { buildProgressionPlan, evaluateVoiceLedChord } from '../voiceLeadingLab';
+import {
+  evaluateArticulationContrast,
+  evaluatePolyrhythmTap,
+  evaluateVoicingBalance,
+  getPolyrhythmSpec,
+} from '../independenceLab';
+import {
+  applyCompletedDailySession,
+  buildDailySessionPlan,
+  localDateStamp,
+} from '../dailySessionStore';
 import { generateKeyWarmupXml, generateSightReadingXml } from '../exerciseGenerator';
 import {
   evaluateChoiceAnswer,
@@ -1722,5 +1748,233 @@ describe('Phase 3 MIDI Flash Drills & Interval Leap Callouts', () => {
     expect(formatIntervalLeapLabel(12)).toBe('+8ve');
     expect(formatIntervalLeapLabel(-12)).toBe('-8ve');
     expect(formatIntervalLeapLabel(6)).toBe('+TT');
+  });
+});
+
+describe('Phase A: Take Playback, Spaced-Repetition Decay & Syncopated Pedal Analyzer', () => {
+  it('reconstructs sustain-extended sounding durations from recorded MIDI note/pedal events', () => {
+    const notes = buildRecordedTakeNotes(
+      [
+        { type: 'sustain', timeSec: 0.0, sustainDown: true },
+        { type: 'noteon', timeSec: 0.1, midi: 60, velocity: 0.7 },
+        { type: 'noteoff', timeSec: 0.35, midi: 60 }, // key released, pedal keeps holding!
+        { type: 'noteon', timeSec: 0.5, midi: 64, velocity: 0.8 },
+        { type: 'noteoff', timeSec: 0.7, midi: 64 },
+        { type: 'sustain', timeSec: 1.5, sustainDown: false }, // pedal releases BOTH C4 & E4 at 1.5s
+      ],
+      2.0,
+    );
+    expect(notes).toHaveLength(2);
+    expect(notes[0].midi).toBe(60);
+    expect(notes[0].durationSec).toBeCloseTo(1.4, 2);
+    expect(notes[1].midi).toBe(64);
+    expect(notes[1].durationSec).toBeCloseTo(1.0, 2);
+  });
+
+  it('flags mastered bars older than 7 days as Review Due and selects the oldest stale phrase', () => {
+    const now = Date.now();
+    const DAY = 86_400_000;
+    const measures: MeasureInfo[] = Array.from({ length: 6 }, (_, i) => ({
+      index: i,
+      number: i + 1,
+      startBeat: i * 4,
+      durationBeats: 4,
+      timeSigBeats: 4,
+      timeSigBeatType: 4,
+      tempoBpm: 100,
+      keyFifths: 0,
+    }));
+
+    const freshStat = {
+      measureNumber: 1,
+      bestWaitScore: 95,
+      bestRhythmScore: 92,
+      bestTempoPercent: 95,
+      attempts: 3,
+      lastPracticedAt: now - 2 * DAY,
+    };
+    const staleStat = {
+      measureNumber: 4,
+      bestWaitScore: 96,
+      bestRhythmScore: 94,
+      bestTempoPercent: 100,
+      attempts: 5,
+      lastPracticedAt: now - 10 * DAY,
+    };
+
+    expect(computeMeasureFreshness(freshStat, now).isReviewDue).toBe(false);
+    const staleF = computeMeasureFreshness(staleStat, now);
+    expect(staleF.isReviewDue).toBe(true);
+    expect(staleF.daysSince).toBeCloseTo(10, 1);
+
+    const rec = selectReviewDuePhrase(
+      measures,
+      { scoreId: 'test', measures: { 1: freshStat, 4: staleStat } },
+      now,
+      3,
+    );
+    expect(rec).not.toBeNull();
+    expect(rec!.startMeasure).toBe(3); // 1-bar lead-in before stale m.4
+    expect(rec!.oldestDays).toBe(10);
+  });
+
+  it('classifies clean syncopated chord lifts vs. muddy pedal holds across chord changes', () => {
+    const measures: MeasureInfo[] = [
+      { index: 0, number: 1, startBeat: 0, durationBeats: 4, timeSigBeats: 4, timeSigBeatType: 4, tempoBpm: 80, keyFifths: 0 },
+      { index: 1, number: 2, startBeat: 4, durationBeats: 4, timeSigBeats: 4, timeSigBeatType: 4, tempoBpm: 80, keyFifths: 0 },
+      { index: 2, number: 3, startBeat: 8, durationBeats: 4, timeSigBeats: 4, timeSigBeatType: 4, tempoBpm: 80, keyFifths: 0 },
+    ];
+    const spans = [
+      { measureNumber: 1, startBeatInMeasure: 0, endBeatInMeasure: 4, label: 'C maj', rootPc: 0, bassPc: 0, quality: 'maj' as const, confidence: 1, isArpeggiated: true },
+      { measureNumber: 2, startBeatInMeasure: 0, endBeatInMeasure: 4, label: 'D min7', rootPc: 2, bassPc: 0, quality: 'min7' as const, confidence: 1, isArpeggiated: true },
+      { measureNumber: 3, startBeatInMeasure: 0, endBeatInMeasure: 4, label: 'G7', rootPc: 7, bassPc: 11, quality: 'dom7' as const, confidence: 1, isArpeggiated: true },
+    ];
+
+    // Beat 4 (C -> Dm7): clean syncopated lift at beat 4.15 & re-press at 4.3
+    // Beat 8 (Dm7 -> G7): muddy hold continuously held from 4.3 to 11.5!
+    const analysis = evaluatePedalTimeline(
+      [
+        { beat: 0.2, timeSec: 0.1, down: true },
+        { beat: 4.15, timeSec: 2.1, down: false },
+        { beat: 4.3, timeSec: 2.2, down: true },
+        { beat: 11.5, timeSec: 5.7, down: false },
+      ],
+      spans,
+      measures,
+      0,
+      12,
+    );
+
+    expect(analysis.cleanChanges).toBe(1);
+    expect(analysis.muddyChanges).toBe(1);
+    expect(analysis.clarityScore).toBe(50);
+    expect(analysis.segments.some((s) => s.status === 'harmonic_mud')).toBe(true);
+    expect(analysis.segments.some((s) => s.status === 'clean_syncopated')).toBe(true);
+  });
+});
+
+describe('Phase B: Bass Clef/Ledger Speed Drill & Chord Voice-Leading Lab', () => {
+  it('computes accurate bass/treble staff positions, ledger lines, EMA reaction stats & spaced-repetition ranking', () => {
+    const bassPool = getStaffNotePool('bass');
+    const c2 = bassPool.find((n) => n.label === 'C2')!;
+    const g2 = bassPool.find((n) => n.label === 'G2')!;
+    const c4Bass = bassPool.find((n) => n.label === 'C4')!;
+    expect(g2.staffPos).toBe(0); // bottom line of bass clef
+    expect(getLedgerLinePositions(g2.staffPos)).toEqual([]);
+    expect(c2.staffPos).toBe(-4);
+    expect(c2.isLedger).toBe(true);
+    expect(getLedgerLinePositions(c2.staffPos)).toEqual([-2, -4]);
+    expect(c4Bass.staffPos).toBe(10); // Middle C above bass staff = 1 ledger line
+    expect(getLedgerLinePositions(c4Bass.staffPos)).toEqual([10]);
+
+    let store = recordStaffReaction({}, g2, 480, true);
+    store = recordStaffReaction(store, c2, 2900, false); // slow + missed!
+    const slowest = getSlowestStaffNotes('bass', store, 2);
+    expect(slowest[0].label).toBe('C2');
+    expect(slowest[0].emaMs).toBeGreaterThan(2000);
+
+    // Picker never repeats the immediate previous note
+    const next = pickNextStaffTarget('bass', store, 'bass:36', () => 0.1);
+    expect(next.midi).not.toBe(36);
+  });
+
+  it('transposes chord progressions and rewards smooth inversions over jumpy root-position leaps', () => {
+    // Classical I - IV - V7 - I in C major (0 fifths)
+    const plan = buildProgressionPlan('classical_1451', 0);
+    expect(plan.steps.map((s) => s.symbol)).toEqual(['C', 'F', 'G7', 'C']);
+
+    // Step 0: C major (C4-E4-G4 = 60, 64, 67)
+    const ev0 = evaluateVoiceLedChord(plan.steps[0], [60, 64, 67], null, 0)!;
+    expect(ev0.correct).toBe(true);
+    expect(ev0.smoothness).toBe('first');
+
+    // Step 1 (F major): smooth 2nd inversion C4-F4-A4 (60, 65, 69) -> avg move = 1.0 st -> Smooth!
+    const evSmooth = evaluateVoiceLedChord(plan.steps[1], [60, 65, 69], [60, 64, 67], 0)!;
+    expect(evSmooth.correct).toBe(true);
+    expect(evSmooth.smoothness).toBe('smooth');
+    expect(evSmooth.score).toBe(100);
+
+    // Step 1 (F major): jumpy root position F4-A4-C5 (65, 69, 72) -> > 4st jump -> Jumpy with inversion hint!
+    const evJumpy = evaluateVoiceLedChord(plan.steps[1], [65, 69, 72], [60, 64, 67], 0)!;
+    expect(evJumpy.correct).toBe(true);
+    expect(evJumpy.smoothness).toBe('jumpy');
+    expect(evJumpy.hint).toBeDefined();
+
+    // Wrong chord (D minor instead of F major)
+    const evWrong = evaluateVoiceLedChord(plan.steps[1], [62, 65, 69], [60, 64, 67], 0)!;
+    expect(evWrong.correct).toBe(false);
+  });
+});
+
+describe('Phase C: Hand Independence Lab & Guided Daily Session Planner', () => {
+  it('evaluates RH/LH voicing balance, legato-vs-staccato articulation contrast, and 2:3 / 3:4 polyrhythm taps', () => {
+    // Voicing balance: RH f (0.82 -> 104) vs LH p (0.42 -> 53) => +51 delta -> passes!
+    const vPass = evaluateVoicingBalance([0.42, 0.44], [0.82, 0.8], 'rh_louder');
+    expect(vPass.passed).toBe(true);
+    expect(vPass.delta).toBeGreaterThanOrEqual(40);
+    // Inverted dynamics when RH should lead -> fails
+    const vFail = evaluateVoicingBalance([0.85], [0.45], 'rh_louder');
+    expect(vFail.passed).toBe(false);
+
+    // Articulation contrast: RH held 90%, LH bounced 32% -> passes!
+    const aPass = evaluateArticulationContrast(
+      [
+        { hand: 'RH', holdRatio: 0.92 },
+        { hand: 'RH', holdRatio: 0.88 },
+        { hand: 'LH', holdRatio: 0.3 },
+        { hand: 'LH', holdRatio: 0.34 },
+      ],
+      'rh_legato_lh_staccato',
+    );
+    expect(aPass.overallPassed).toBe(true);
+
+    // Polyrhythm 2:3 (6 LCM ticks; LH at ticks 0,3; RH at ticks 0,2,4; cycle = 1200ms -> 200ms/tick)
+    const spec = getPolyrhythmSpec('2:3');
+    expect(spec.lcmTicks).toBe(6);
+    const rhHit = evaluatePolyrhythmTap(spec, 'RH', 415, 1200); // tick 2 = 400ms -> +15ms
+    expect(rhHit.onBeat).toBe(true);
+    expect(rhHit.nearestTick).toBe(2);
+    const lhMiss = evaluatePolyrhythmTap(spec, 'LH', 400, 1200); // LH expects 0 or 600ms -> -200ms off!
+    expect(lhMiss.onBeat).toBe(false);
+  });
+
+  it('allocates exact 5/10/15-min daily session blocks and rolls consecutive-day streaks cleanly', () => {
+    const plan10 = buildDailySessionPlan({
+      minutes: 10,
+      pieceTitle: 'Prelude in C',
+      keyLabel: 'C Major',
+      repertoireHint: 'Weakest bars mm.21-24',
+    });
+    expect(plan10).toHaveLength(4);
+    expect(plan10.reduce((sum, b) => sum + b.durationSec, 0)).toBe(600);
+
+    const day1 = new Date(2026, 11, 1, 10, 0, 0).getTime();
+    const day2 = new Date(2026, 11, 2, 10, 0, 0).getTime();
+    const day5 = new Date(2026, 11, 5, 10, 0, 0).getTime();
+
+    const s0 = {
+      dailyStreak: 0,
+      lastSessionDate: null,
+      todayDate: localDateStamp(day1),
+      todayMinutes: 0,
+      totalSessions: 0,
+    };
+    const s1 = applyCompletedDailySession(s0, 10, day1);
+    expect(s1.dailyStreak).toBe(1);
+    expect(s1.todayMinutes).toBe(10);
+
+    // Same-day extra 5-min session adds minutes without double-incrementing streak
+    const s1b = applyCompletedDailySession(s1, 5, day1 + 3600_000);
+    expect(s1b.dailyStreak).toBe(1);
+    expect(s1b.todayMinutes).toBe(15);
+
+    // Next consecutive day increments streak -> 2
+    const s2 = applyCompletedDailySession(s1b, 10, day2);
+    expect(s2.dailyStreak).toBe(2);
+    expect(s2.todayMinutes).toBe(10);
+
+    // 3-day gap resets streak -> 1
+    const s5 = applyCompletedDailySession(s2, 5, day5);
+    expect(s5.dailyStreak).toBe(1);
   });
 });

@@ -2073,3 +2073,454 @@ code {
   color: #cbd5e1;
   font-weight: 400;
 }
+
+/* ---- Phase A: Hear Yourself A/B, Review Due, Cold Run & Syncopated Pedal Ribbon ---- */
+.take-ab-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.review-due-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-color: rgba(251, 146, 60, 0.55) !important;
+  background: rgba(234, 88, 12, 0.18) !important;
+  color: #fed7aa !important;
+  font-weight: 600;
+}
+
+.cold-run-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-color: rgba(56, 189, 248, 0.5) !important;
+  background: rgba(14, 165, 233, 0.14) !important;
+  color: #bae6fd !important;
+  font-weight: 600;
+}
+
+.cold-run-btn.active {
+  border-color: #f43f5e !important;
+  background: rgba(244, 63, 94, 0.25) !important;
+  color: #fecdd3 !important;
+}
+
+.heatmap-cell.is-review-due {
+  position: relative;
+  box-shadow: inset 0 0 0 1.5px #fb923c;
+}
+
+.heatmap-cell.is-review-due::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #fb923c;
+}
+
+.pedal-ribbon-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  margin-bottom: 4px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+}
+
+.pedal-ribbon-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 240px;
+  max-width: 390px;
+}
+
+.pedal-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #94a3b8;
+  transition: background 0.1s, border-color 0.1s, color 0.1s;
+}
+
+.pedal-live-badge.is-down {
+  border-color: #22c55e;
+  background: rgba(22, 163, 74, 0.28);
+  color: #bbf7d0;
+}
+
+.pedal-clarity-score {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.pedal-ribbon-tip {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.pedal-ribbon-svg {
+  flex: 1 1 240px;
+  height: 34px;
+  max-width: 680px;
+  background: rgba(2, 6, 23, 0.55);
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+}
+
+/* ---- Phase B: Staff Speed Drill & Chord Voice-Leading Lab ---- */
+.flash-staffspeed-svg {
+  width: 185px;
+  height: 116px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+}
+
+.ledger-tag {
+  margin-left: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+  vertical-align: middle;
+}
+
+.staff-bottlenecks-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.bottleneck-pill {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid #334155;
+  color: #cbd5e1;
+}
+
+.bottleneck-pill.is-slow {
+  border-color: rgba(251, 146, 60, 0.55);
+  background: rgba(234, 88, 12, 0.16);
+  color: #fed7aa;
+}
+
+.vl-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vl-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.vl-step-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid #334155;
+  background: rgba(30, 41, 59, 0.65);
+  color: #e2e8f0;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, transform 0.08s;
+}
+
+.vl-step-card:hover {
+  border-color: #64748b;
+  transform: translateY(-1px);
+}
+
+.vl-step-card.is-current {
+  border-color: #38bdf8;
+  background: rgba(14, 165, 233, 0.16);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.vl-step-card.is-done.tone-smooth,
+.vl-step-card.is-done.tone-first {
+  border-color: rgba(34, 197, 94, 0.55);
+  background: rgba(22, 163, 74, 0.16);
+}
+
+.vl-step-card.is-done.tone-good {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(14, 165, 233, 0.14);
+}
+
+.vl-step-card.is-done.tone-jumpy {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(217, 119, 6, 0.14);
+}
+
+.vl-step-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  width: 100%;
+  gap: 6px;
+}
+
+.vl-roman {
+  font-size: 11px;
+  font-weight: 700;
+  color: #a5b4fc;
+}
+
+.vl-symbol {
+  font-size: 15px;
+  color: #f8fafc;
+}
+
+.vl-tones {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.vl-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.vl-badge.tone-smooth,
+.vl-badge.tone-first {
+  background: rgba(22, 163, 74, 0.25);
+  color: #86efac;
+}
+
+.vl-badge.tone-good {
+  background: rgba(14, 165, 233, 0.25);
+  color: #bae6fd;
+}
+
+.vl-badge.tone-jumpy {
+  background: rgba(245, 158, 11, 0.25);
+  color: #fde68a;
+}
+
+/* ---- Phase C: Hand Independence Lab & Guided Daily Session ---- */
+.indep-panel-wrap,
+.daily-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.indep-stage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid #334155;
+}
+
+.indep-meters-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.indep-meter-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.indep-meter-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.indep-bar-track {
+  height: 12px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+  border: 1px solid #334155;
+}
+
+.indep-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.12s ease-out;
+}
+
+.indep-bar-fill.fill-lh {
+  background: linear-gradient(90deg, #7c3aed, #a78bfa);
+}
+
+.indep-bar-fill.fill-rh {
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+}
+
+.indep-bar-fill.fill-good {
+  background: linear-gradient(90deg, #16a34a, #4ade80);
+}
+
+.poly-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.poly-grid {
+  display: grid;
+  gap: 4px;
+  align-items: center;
+}
+
+.poly-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.poly-cell {
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid #1e293b;
+  background: rgba(30, 41, 59, 0.55);
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.06s, background 0.06s, border-color 0.06s;
+}
+
+.poly-cell.is-rh-hit {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
+}
+
+.poly-cell.is-lh-hit {
+  background: rgba(139, 92, 246, 0.28);
+  border-color: rgba(167, 139, 250, 0.65);
+  color: #ede9fe;
+}
+
+.poly-cell.is-cursor {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 2px #facc15;
+}
+
+.daily-blocks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+
+.daily-block-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #334155;
+  background: rgba(30, 41, 59, 0.65);
+}
+
+.daily-block-card strong {
+  font-size: 12.5px;
+  color: #f8fafc;
+}
+
+.daily-block-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+}
+
+.daily-block-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.daily-block-dur {
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.daily-streak-chip {
+  border-color: rgba(251, 146, 60, 0.5) !important;
+  color: #fed7aa !important;
+}
+
+.daily-active-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+  background: linear-gradient(90deg, rgba(194, 65, 12, 0.28), rgba(14, 116, 144, 0.28));
+  border-bottom: 1px solid rgba(251, 146, 60, 0.45);
+  color: #ffedd5;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.daily-active-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.daily-countdown-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}

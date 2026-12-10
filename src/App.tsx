@@ -37,6 +37,9 @@ import {
   NoteEvent,
   ParsedScore,
   PracticeMode,
+  RecordedPedalEvent,
+  RecordedTake,
+  RecordedTakeNote,
   ScoreProgress,
   SheetHoldStatus,
   SheetNoteMark,
@@ -92,7 +95,9 @@ import { analyzeScoreChords, detectIsMinorKey } from './engine/chordAnalyzer';
 import {
   GeneratedExercise,
   SightReadingOptions,
+  generateKeyWarmupXml,
   generateSightReadingXml,
+  getKeyDisplayLabel,
 } from './engine/exerciseGenerator';
 import {
   PatternOccurrence,
@@ -103,7 +108,24 @@ import {
   clearScoreProgress,
   loadScoreProgress,
   recordAttemptProgress,
+  recordColdRun,
+  selectReviewDuePhrase,
+  selectWeakestPhrase,
 } from './engine/progressStore';
+import {
+  DailyDurationMinutes,
+  DailySessionBlock,
+  DailySessionStats,
+  applyCompletedDailySession,
+  loadDailySessionStats,
+  saveDailySessionStats,
+} from './engine/dailySessionStore';
+import {
+  RawTakeEvent,
+  TakePlaybackMode,
+  buildRecordedTakeNotes,
+  takePlayer,
+} from './engine/takePlayer';
 import { loadUserSettings, saveUserSettings } from './engine/settingsStore';
 import { STARTER_SCORES, loadStarterScoreXml } from './scores/starterScores';
 import { SheetMusicViewer } from './components/SheetMusicViewer';
@@ -111,8 +133,12 @@ import { PianoKeyboard } from './components/PianoKeyboard';
 import { MasteryHeatmap } from './components/MasteryHeatmap';
 import { StructureExplorer } from './components/StructureExplorer';
 import { TimingBiasStrip } from './components/TimingBiasStrip';
+import { PedalRibbon } from './components/PedalRibbon';
 import { TrainingStudio, TrainingTab } from './components/TrainingStudio';
 import { FlashDrillsPanel } from './components/FlashDrillsPanel';
+import { VoiceLeadingPanel } from './components/VoiceLeadingPanel';
+import { HandIndependencePanel } from './components/HandIndependencePanel';
+import { DailySessionPanel } from './components/DailySessionPanel';
 
 export function App() {
   // Load persisted studio settings once on boot
@@ -197,16 +223,54 @@ export function App() {
   const [showRomanNumerals, setShowRomanNumerals] = useState(initialSettings.showRomanNumerals);
   const [lookAheadMode, setLookAheadMode] = useState(initialSettings.lookAheadMode);
   const [showIntervalTags, setShowIntervalTags] = useState(initialSettings.showIntervalTags);
+  const [showPedalGuide, setShowPedalGuide] = useState(initialSettings.showPedalGuide);
   const [showPianoRoll, setShowPianoRoll] = useState(initialSettings.showPianoRoll);
   const [showTimingBias, setShowTimingBias] = useState(true);
+  const [sustainDown, setSustainDown] = useState(false);
+  const [pedalEvents, setPedalEvents] = useState<RecordedPedalEvent[]>([]);
+  const [lastRecordedTake, setLastRecordedTake] = useState<RecordedTake | null>(null);
+  const [takePlaybackMode, setTakePlaybackMode] = useState<TakePlaybackMode>('idle');
+  const [isColdRunActive, setIsColdRunActive] = useState(false);
+  const isColdRunActiveRef = useRef(false);
+  isColdRunActiveRef.current = isColdRunActive;
+  const coldRunSavedRef = useRef<{
+    startMeasure: number;
+    endMeasure: number;
+    mode: PracticeMode;
+    hintMode: HintMode;
+    loopRepeat: boolean;
+    tempoPercent: number;
+    focusLoopOnly: boolean;
+  } | null>(null);
+  const rawTakeEventsRef = useRef<RawTakeEvent[]>([]);
+  const referenceTakeNotesRef = useRef<RecordedTakeNote[]>([]);
+  const pedalEventsRef = useRef<RecordedPedalEvent[]>([]);
   const [showDifficultyDetails, setShowDifficultyDetails] = useState(false);
   const [showStructurePanel, setShowStructurePanel] = useState(false);
   const [showTrainingStudio, setShowTrainingStudio] = useState(false);
-  const [trainingTab, setTrainingTab] = useState<TrainingTab>('warmup');
-  const [flashMidiEvent, setFlashMidiEvent] = useState<{ midi: number; seq: number } | null>(null);
+  const [trainingTab, setTrainingTab] = useState<TrainingTab>('daily');
+  const [dailyStats, setDailyStats] = useState<DailySessionStats>(() => loadDailySessionStats());
+  const [activeDailySession, setActiveDailySession] = useState<{
+    minutes: DailyDurationMinutes;
+    blocks: DailySessionBlock[];
+    blockIdx: number;
+    remainingSec: number;
+  } | null>(null);
+  const [flashMidiEvent, setFlashMidiEvent] = useState<{
+    midi: number;
+    velocity?: number;
+    seq: number;
+  } | null>(null);
+  const [flashMidiRelease, setFlashMidiRelease] = useState<{
+    midi: number;
+    seq: number;
+  } | null>(null);
   const flashMidiSeqRef = useRef(0);
-  const isFlashDrillActiveRef = useRef(false);
-  isFlashDrillActiveRef.current = showTrainingStudio && trainingTab === 'flash';
+  const flashReleaseSeqRef = useRef(0);
+  const isTrainingMidiInteractiveRef = useRef(false);
+  isTrainingMidiInteractiveRef.current =
+    showTrainingStudio &&
+    (trainingTab === 'flash' || trainingTab === 'voice_leading' || trainingTab === 'independence');
   const [activeTraining, setActiveTraining] = useState<{
     kind: 'warmup' | 'sightread';
     subtitle: string;
@@ -583,6 +647,7 @@ export function App() {
     playbackGenRef.current += 1;
     setIsPlaying(false);
     isPlayingRef.current = false;
+    takePlayer.stop(setTakePlaybackMode);
     audioEngine.stopAll();
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
@@ -616,6 +681,11 @@ export function App() {
     setPinnedPatternId(null);
     setHoveredPatternId(null);
     setLastSummary(null);
+    setLastRecordedTake(null);
+    pedalEventsRef.current = [];
+    setPedalEvents([]);
+    setIsColdRunActive(false);
+    coldRunSavedRef.current = null;
     setStreak(0);
     setRampBanner(null);
     setLoopIteration(0);
@@ -744,6 +814,7 @@ export function App() {
     isPlayingRef.current = false;
     setCountInDisplay(null);
     cancelWaitHold();
+    takePlayer.stop(setTakePlaybackMode);
     audioEngine.stopAll();
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
@@ -760,6 +831,132 @@ export function App() {
       beatLabel: '',
     });
   }, [cancelWaitHold]);
+
+  const activateDailyBlock = useCallback(
+    (block: DailySessionBlock) => {
+      const baseScore = savedRepertoireRef.current?.score ?? score;
+      const baseFifths = baseScore.keySignature.fifths;
+      const baseMinor = detectIsMinorKey(baseScore);
+      const keyMode = baseMinor ? 'minor' : 'major';
+
+      if (block.kind === 'warmup') {
+        const ex = generateKeyWarmupXml({
+          keyFifths: baseFifths,
+          mode: keyMode,
+          kind: 'full',
+          octaves: 1,
+          hands: 'both',
+        });
+        launchGeneratedExercise('warmup', ex, 'both');
+      } else if (block.kind === 'flash') {
+        stopPlayback();
+        setTrainingTab('flash');
+        setShowTrainingStudio(true);
+      } else if (block.kind === 'sightread') {
+        const srOpts: SightReadingOptions = {
+          keyFifths: baseFifths,
+          mode: keyMode,
+          level: 2,
+          bars: 4,
+          timeSig: '4/4',
+          hands: 'both',
+          seed: Math.floor(Math.random() * 1_000_000_000),
+        };
+        const ex = generateSightReadingXml(srOpts);
+        launchGeneratedExercise('sightread', ex, 'both', srOpts);
+      } else {
+        setShowTrainingStudio(false);
+        if (savedRepertoireRef.current) {
+          handleReturnToRepertoire();
+        }
+        const repProg = loadScoreProgress(baseScore.id);
+        const due = selectReviewDuePhrase(baseScore.measures, repProg);
+        const weak = selectWeakestPhrase(baseScore.measures, repProg, 3);
+        if (due) {
+          setStartMeasure(due.startMeasure);
+          setEndMeasure(due.endMeasure);
+        } else if (weak) {
+          setStartMeasure(weak.startMeasure);
+          setEndMeasure(weak.endMeasure);
+        }
+      }
+    },
+    [score, launchGeneratedExercise, stopPlayback, handleReturnToRepertoire],
+  );
+
+  const handleStartDailySession = useCallback(
+    (minutes: DailyDurationMinutes, blocks: DailySessionBlock[]) => {
+      if (blocks.length === 0) return;
+      setActiveDailySession({
+        minutes,
+        blocks,
+        blockIdx: 0,
+        remainingSec: blocks[0].durationSec,
+      });
+      activateDailyBlock(blocks[0]);
+    },
+    [activateDailyBlock],
+  );
+
+  const finishDailySession = useCallback(
+    (minutes: DailyDurationMinutes) => {
+      setActiveDailySession(null);
+      setDailyStats((prev) => {
+        const updated = applyCompletedDailySession(prev, minutes);
+        saveDailySessionStats(updated);
+        setRampBanner(
+          `Daily ${minutes}-Min Session Complete! Streak: ${updated.dailyStreak} day${updated.dailyStreak === 1 ? '' : 's'}!`,
+        );
+        window.setTimeout(() => setRampBanner(null), 5000);
+        return updated;
+      });
+    },
+    [],
+  );
+
+  const handleAdvanceDailyBlock = useCallback(() => {
+    setActiveDailySession((prev) => {
+      if (!prev) return null;
+      const nextIdx = prev.blockIdx + 1;
+      if (nextIdx >= prev.blocks.length) {
+        window.setTimeout(() => finishDailySession(prev.minutes), 0);
+        return null;
+      }
+      const nextBlock = prev.blocks[nextIdx];
+      window.setTimeout(() => activateDailyBlock(nextBlock), 0);
+      return {
+        ...prev,
+        blockIdx: nextIdx,
+        remainingSec: nextBlock.durationSec,
+      };
+    });
+  }, [activateDailyBlock, finishDailySession]);
+
+  // 1-second countdown timer for active Daily Session
+  useEffect(() => {
+    if (!activeDailySession) return;
+    const id = window.setInterval(() => {
+      setActiveDailySession((prev) => {
+        if (!prev) return null;
+        if (prev.remainingSec > 1) {
+          return { ...prev, remainingSec: prev.remainingSec - 1 };
+        }
+        const nextIdx = prev.blockIdx + 1;
+        if (nextIdx >= prev.blocks.length) {
+          window.setTimeout(() => finishDailySession(prev.minutes), 0);
+          return null;
+        }
+        const nextBlock = prev.blocks[nextIdx];
+        window.setTimeout(() => activateDailyBlock(nextBlock), 0);
+        return {
+          ...prev,
+          blockIdx: nextIdx,
+          remainingSec: nextBlock.durationSec,
+        };
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeDailySession !== null, activateDailyBlock, finishDailySession]);
 
   // Hard cleanup on unmount / HMR reload so no audio or rAF loop is ever orphaned
   useEffect(() => {
@@ -808,6 +1005,7 @@ export function App() {
       showRomanNumerals,
       lookAheadMode,
       showIntervalTags,
+      showPedalGuide,
       showPianoRoll,
       zoom,
       selectedStarterId: selectedStarterId === 'custom' ? initialSettings.selectedStarterId : selectedStarterId,
@@ -846,6 +1044,7 @@ export function App() {
     showRomanNumerals,
     lookAheadMode,
     showIntervalTags,
+    showPedalGuide,
     showPianoRoll,
     zoom,
     selectedStarterId,
@@ -921,7 +1120,33 @@ export function App() {
         setShowTimingBias(true);
       }
       setLoopIteration((n) => n + 1);
-      const updatedProgress = recordAttemptProgress(score.id, summary);
+      let updatedProgress = recordAttemptProgress(score.id, summary);
+      if (isColdRunActiveRef.current && summary.mode === 'rhythm') {
+        updatedProgress = recordColdRun(score.id, {
+          timestamp: Date.now(),
+          overallScore: summary.overallScore,
+          pitchAccuracy: summary.pitchAccuracy,
+          timingScore: summary.timingScore,
+          tempoPercent: summary.tempoPercent,
+          bpm: summary.bpm,
+        });
+        const saved = coldRunSavedRef.current;
+        coldRunSavedRef.current = null;
+        setIsColdRunActive(false);
+        if (saved) {
+          setStartMeasure(saved.startMeasure);
+          setEndMeasure(saved.endMeasure);
+          setMode(saved.mode);
+          setHintMode(saved.hintMode);
+          setLoopRepeat(saved.loopRepeat);
+          setTempoPercent(saved.tempoPercent);
+          setFocusLoopOnly(saved.focusLoopOnly);
+        }
+        setRampBanner(
+          `Cold Run Complete: ${summary.overallScore}% (Pitch ${summary.pitchAccuracy}% · Timing ${summary.timingScore}% @ ${summary.tempoPercent}%)`,
+        );
+        window.setTimeout(() => setRampBanner(null), 5000);
+      }
       setProgress(updatedProgress);
 
       const bannerParts: string[] = [];
@@ -1116,6 +1341,23 @@ export function App() {
           handFilter,
           splitMidi: 60,
         });
+        if (!isResuming) {
+          rawTakeEventsRef.current = [];
+          pedalEventsRef.current = sustainDownRef.current
+            ? [{ beat: loopStartBeat, timeSec: 0, down: true }]
+            : [];
+          setPedalEvents(pedalEventsRef.current.slice());
+          referenceTakeNotesRef.current = loopNotesActive.map((n) => {
+            const startSec = tempoMap.beatToSeconds(n.startBeat);
+            const endSec = tempoMap.beatToSeconds(n.startBeat + n.soundingDurationBeats);
+            return {
+              midi: n.midi,
+              startSec,
+              durationSec: Math.max(0.08, (endSec - startSec) * 0.94),
+              velocity: Math.min(0.96, Math.max(0.22, n.dynamicVelocity ?? 0.68)),
+            };
+          });
+        }
       } else {
         rhythmSessionRef.current = null;
       }
@@ -1246,6 +1488,19 @@ export function App() {
               }
             }
             finishedSummary = rhythmSessionRef.current.finalize(90, loopDurationSec * 1000);
+            if (!rhythmTapOnlyRef.current && rawTakeEventsRef.current.length > 0) {
+              const userNotes = buildRecordedTakeNotes(rawTakeEventsRef.current, loopDurationSec);
+              setLastRecordedTake({
+                scoreId: score.id,
+                startMeasure,
+                endMeasure,
+                bpm,
+                tempoPercent: tPct,
+                durationSec: loopDurationSec,
+                userNotes,
+                referenceNotes: referenceTakeNotesRef.current,
+              });
+            }
             nextTempoOverride = handleLoopComplete(finishedSummary);
           } else {
             setLoopIteration((n) => n + 1);
@@ -1339,6 +1594,7 @@ export function App() {
       return;
     }
 
+    takePlayer.stop(setTakePlaybackMode);
     setIsPlaying(true);
     isPlayingRef.current = true;
     setInspectedSlice(null);
@@ -1361,11 +1617,13 @@ export function App() {
     if (modeRef.current === 'wait') {
       resetWaitCounters();
       if (!isPlayingRef.current) {
-        setIsPlaying(true);
+        takePlayer.stop(setTakePlaybackMode);
+    setIsPlaying(true);
         isPlayingRef.current = true;
       }
     } else {
-      setIsPlaying(true);
+      takePlayer.stop(setTakePlaybackMode);
+    setIsPlaying(true);
       isPlayingRef.current = true;
       startTimedPass();
     }
@@ -1620,10 +1878,10 @@ export function App() {
           });
         }
 
-        // Route live MIDI / virtual key presses directly to Flash Drills when that tab is open
-        if (isFlashDrillActiveRef.current) {
+        // Route live MIDI / virtual key presses directly to interactive Training Studio labs when open
+        if (isTrainingMidiInteractiveRef.current) {
           const nextSeq = ++flashMidiSeqRef.current;
-          setFlashMidiEvent({ midi, seq: nextSeq });
+          setFlashMidiEvent({ midi, velocity, seq: nextSeq });
           return;
         }
 
@@ -1865,6 +2123,14 @@ export function App() {
           if (elapsedMs < -rhythmWin.maxWindowMs) {
             return;
           }
+          if (!rhythmTapOnlyRef.current) {
+            rawTakeEventsRef.current.push({
+              type: 'noteon',
+              timeSec: Math.max(0, elapsedMs / 1000),
+              midi,
+              velocity,
+            });
+          }
           const fb = rhythmSessionRef.current.recordNoteOn(midi, elapsedMs, velocity);
           if (fb) {
             flashKey(midi, 'correct');
@@ -1938,9 +2204,22 @@ export function App() {
           return next;
         });
 
+        if (isTrainingMidiInteractiveRef.current) {
+          const nextSeq = ++flashReleaseSeqRef.current;
+          setFlashMidiRelease({ midi, seq: nextSeq });
+          return;
+        }
+
         // Record NoteOff in Rhythm Mode for note hold / articulation scoring & score badges
         if (isPlayingRef.current && modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
+          if (!rhythmTapOnlyRef.current) {
+            rawTakeEventsRef.current.push({
+              type: 'noteoff',
+              timeSec: Math.max(0, elapsedMs / 1000),
+              midi,
+            });
+          }
           const holdFb = rhythmSessionRef.current.recordNoteOff(midi, elapsedMs);
           if (holdFb && holdFb.kind !== 'clean') {
             const ev = noteById.get(holdFb.noteId);
@@ -2161,8 +2440,27 @@ export function App() {
         const down = ev.value >= 64;
         audioEngine.setSustain(down);
         sustainDownRef.current = down;
+        setSustainDown(down);
+        if (down) {
+          // Auto-reveal the Syncopated Pedal Ribbon the moment a real CC64 pedal is pressed
+          setShowPedalGuide(true);
+        }
         if (isPlayingRef.current && modeRef.current === 'rhythm' && rhythmSessionRef.current) {
           const elapsedMs = (audioEngine.getCurrentTime() - loopAudioStartSecRef.current) * 1000;
+          rawTakeEventsRef.current.push({
+            type: 'sustain',
+            timeSec: Math.max(0, elapsedMs / 1000),
+            sustainDown: down,
+          });
+          if (currentTimedBeatRef.current !== null && !inCountInRef.current) {
+            const pEv: RecordedPedalEvent = {
+              beat: currentTimedBeatRef.current,
+              timeSec: Math.max(0, elapsedMs / 1000),
+              down,
+            };
+            pedalEventsRef.current = [...pedalEventsRef.current, pEv];
+            setPedalEvents(pedalEventsRef.current);
+          }
           const closedHolds = rhythmSessionRef.current.recordSustain(down, elapsedMs);
           for (const holdFb of closedHolds) {
             if (holdFb.kind === 'clean') continue;
@@ -2368,6 +2666,61 @@ export function App() {
       setEndMeasure(Math.min(maxMeasureNum, mNum + span - 1));
     }
   };
+
+  // Cold Run readiness check: full piece, hints off, single pass at 100% tempo (restores on exit)
+  const handleToggleColdRun = useCallback(() => {
+    stopPlayback();
+    if (isColdRunActiveRef.current) {
+      const saved = coldRunSavedRef.current;
+      coldRunSavedRef.current = null;
+      setIsColdRunActive(false);
+      if (saved) {
+        setStartMeasure(saved.startMeasure);
+        setEndMeasure(saved.endMeasure);
+        setMode(saved.mode);
+        setHintMode(saved.hintMode);
+        setLoopRepeat(saved.loopRepeat);
+        setTempoPercent(saved.tempoPercent);
+        setFocusLoopOnly(saved.focusLoopOnly);
+      }
+      return;
+    }
+
+    coldRunSavedRef.current = {
+      startMeasure,
+      endMeasure,
+      mode,
+      hintMode,
+      loopRepeat,
+      tempoPercent,
+      focusLoopOnly,
+    };
+    const firstNum = score.measures[0]?.number ?? 1;
+    setStartMeasure(firstNum);
+    setEndMeasure(maxMeasureNum);
+    setMode('rhythm');
+    setRhythmTapOnly(false);
+    setHintMode('off');
+    setLoopRepeat(false);
+    setTempoPercent(100);
+    setFocusLoopOnly(false);
+    setIsColdRunActive(true);
+    setRampBanner(
+      `Cold Run Ready (mm.${firstNum}–${maxMeasureNum} · Hints OFF · 100% Tempo) — press Play / Space to test readiness!`,
+    );
+    window.setTimeout(() => setRampBanner(null), 5000);
+  }, [
+    stopPlayback,
+    startMeasure,
+    endMeasure,
+    mode,
+    hintMode,
+    loopRepeat,
+    tempoPercent,
+    focusLoopOnly,
+    score.measures,
+    maxMeasureNum,
+  ]);
 
   // Weakest-Bars Smart Queue: jump straight to lowest-mastery 2-4 bar phrase (+ 1-bar lead-in)
   const handlePracticeWeakest = useCallback(
@@ -2912,6 +3265,42 @@ export function App() {
       )}
 
       {uploadError && <div className="error-banner">{uploadError}</div>}
+      {activeDailySession && (() => {
+        const curBlock = activeDailySession.blocks[activeDailySession.blockIdx];
+        const mins = Math.floor(activeDailySession.remainingSec / 60);
+        const secs = String(activeDailySession.remainingSec % 60).padStart(2, '0');
+        const isLast = activeDailySession.blockIdx >= activeDailySession.blocks.length - 1;
+        return (
+          <div className="daily-active-banner" role="region" aria-label="Active daily session timer">
+            <span className="daily-active-info">
+              <Flame size={14} />{' '}
+              <strong>
+                Daily Session ({activeDailySession.blockIdx + 1}/{activeDailySession.blocks.length})
+              </strong>
+              : {curBlock?.title}
+              <span className="daily-countdown-pill">
+                {mins}:{secs}
+              </span>
+            </span>
+            <div className="training-active-actions">
+              <button
+                type="button"
+                className="btn btn-pill active"
+                onClick={handleAdvanceDailyBlock}
+              >
+                {isLast ? 'Finish & Log Streak' : 'Next Block →'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setActiveDailySession(null)}
+              >
+                End
+              </button>
+            </div>
+          </div>
+        );
+      })()}
       {activeTraining && (
         <div className="training-active-banner">
           <span className="training-active-label">
@@ -2965,7 +3354,48 @@ export function App() {
           onLaunchSightReading={(ex, opts) =>
             launchGeneratedExercise('sightread', ex, opts.hands, opts)
           }
+          dailySessionSlot={(() => {
+            const baseScore = savedRepertoireRef.current?.score ?? score;
+            const baseMinor = detectIsMinorKey(baseScore);
+            const baseKey = getKeyDisplayLabel(
+              baseScore.keySignature.fifths,
+              baseMinor ? 'minor' : 'major',
+            );
+            const baseProg = loadScoreProgress(baseScore.id);
+            const due = selectReviewDuePhrase(baseScore.measures, baseProg);
+            const weak = selectWeakestPhrase(baseScore.measures, baseProg, 3);
+            const repHint = due
+              ? `Refresh Review Due bars (mm.${due.startMeasure}–${due.endMeasure})`
+              : weak
+                ? weak.reason
+                : 'Polish your active phrase on the Mastery Ladder';
+            return (
+              <DailySessionPanel
+                pieceTitle={baseScore.title}
+                keyLabel={baseKey}
+                repertoireHint={repHint}
+                stats={dailyStats}
+                isSessionActive={Boolean(activeDailySession)}
+                onStartSession={handleStartDailySession}
+              />
+            );
+          })()}
           flashDrillSlot={<FlashDrillsPanel incomingMidiEvent={flashMidiEvent} />}
+          voiceLeadingSlot={
+            <VoiceLeadingPanel
+              pieceKeyFifths={
+                savedRepertoireRef.current?.score.keySignature.fifths ?? score.keySignature.fifths
+              }
+              incomingMidiEvent={flashMidiEvent}
+            />
+          }
+          independenceSlot={
+            <HandIndependencePanel
+              incomingMidiEvent={flashMidiEvent}
+              incomingMidiRelease={flashMidiRelease}
+              onLaunchStudy={(ex) => launchGeneratedExercise('warmup', ex, 'both')}
+            />
+          }
           onClose={() => setShowTrainingStudio(false)}
         />
       )}
@@ -3413,6 +3843,14 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`chip ${showPedalGuide ? 'active' : ''}`}
+            onClick={() => setShowPedalGuide((v) => !v)}
+            title="Syncopated Sustain Pedal Guide (CC64): live damper ribbon showing clean harmony-change lifts vs. blurred chords"
+          >
+            Pedal
+          </button>
+          <button
+            type="button"
             className={`chip ${showPianoRoll ? 'active' : ''}`}
             onClick={() => setShowPianoRoll((v) => !v)}
             aria-pressed={showPianoRoll}
@@ -3605,9 +4043,23 @@ export function App() {
         </div>
       </section>
 
-      {/* Post-pass Timing Bias Strip (Rushing vs. Dragging timeline) */}
+      {/* Post-pass Timing Bias Strip (Rushing vs. Dragging timeline + Hear Yourself A/B) */}
       {showTimingBias && lastSummary?.timingPoints && lastSummary.timingPoints.length > 0 && (
-        <TimingBiasStrip summary={lastSummary} onDismiss={() => setShowTimingBias(false)} />
+        <TimingBiasStrip
+          summary={lastSummary}
+          recordedTake={lastRecordedTake}
+          takePlaybackMode={takePlaybackMode}
+          onPlayTake={(abMode) => {
+            if (!lastRecordedTake) return;
+            stopPlayback();
+            takePlayer.play(lastRecordedTake, abMode, setTakePlaybackMode);
+          }}
+          onStopTake={() => takePlayer.stop(setTakePlaybackMode)}
+          onDismiss={() => {
+            takePlayer.stop(setTakePlaybackMode);
+            setShowTimingBias(false);
+          }}
+        />
       )}
 
       {/* Optional Expandable Mathematical Difficulty Breakdown */}
@@ -3745,6 +4197,30 @@ export function App() {
 
       {/* 61-Key Interactive Keyboard Hint Guide */}
       <section className="keyboard-stage">
+        {/* Optional Syncopated Sustain Pedal Ribbon (auto-reveals on CC64 press or via Pedal chip) */}
+        {showPedalGuide && (() => {
+          const sM = score.measures.find((m) => m.number === startMeasure) ?? score.measures[0];
+          const eM =
+            score.measures.find((m) => m.number === endMeasure) ??
+            score.measures[score.measures.length - 1];
+          const lStart = sM?.startBeat ?? 0;
+          const lEnd = eM ? eM.startBeat + eM.durationBeats : lStart + 4;
+          const curM = score.measures.find((m) => m.number === cursorPos.measure);
+          const curAbsBeat = curM ? curM.startBeat + cursorPos.beat : null;
+          return (
+            <PedalRibbon
+              pedalEvents={pedalEvents}
+              sustainDown={sustainDown}
+              chordSpans={chordSpans}
+              measures={score.measures}
+              loopStartBeat={lStart}
+              loopEndBeat={lEnd}
+              currentBeat={isPlaying ? curAbsBeat : null}
+              onDismiss={() => setShowPedalGuide(false)}
+            />
+          );
+        })()}
+
         {/* Live Note & Beat Progress Strip */}
         <div className="note-progress-strip">
           <div className="note-progress-meta">
@@ -3870,9 +4346,11 @@ export function App() {
           highlightedPattern={highlightedPattern}
           measureTags={structureReport.measureTags}
           showSectionGuides={showStructurePanel}
+          isColdRunActive={isColdRunActive}
           onSelectMeasure={handleHeatmapSelect}
           onPracticeWeakest={handlePracticeWeakest}
           onSelectLadderStep={handleSelectLadderStep}
+          onStartColdRun={handleToggleColdRun}
         />
         <button
           type="button"

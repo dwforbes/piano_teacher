@@ -36,6 +36,7 @@ export interface UserSettings {
   showChordHints: boolean;
   showRomanNumerals: boolean;
   showIntervalTags: boolean;
+  showPedalGuide: boolean;
   showPianoRoll: boolean;
   zoom: number;
   selectedStarterId: string;
@@ -75,6 +76,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   showChordHints: true,
   showRomanNumerals: false,
   showIntervalTags: false,
+  showPedalGuide: false,
   showPianoRoll: false,
   zoom: 0.95,
   selectedStarterId: 'starter_ode_to_joy',
@@ -230,6 +232,10 @@ export function loadUserSettings(): UserSettings {
         typeof parsed.showIntervalTags === 'boolean'
           ? parsed.showIntervalTags
           : DEFAULT_USER_SETTINGS.showIntervalTags,
+      showPedalGuide:
+        typeof parsed.showPedalGuide === 'boolean'
+          ? parsed.showPedalGuide
+          : DEFAULT_USER_SETTINGS.showPedalGuide,
       showPianoRoll:
         typeof parsed.showPianoRoll === 'boolean'
           ? parsed.showPianoRoll

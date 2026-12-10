@@ -1,9 +1,11 @@
 import React, { useMemo } from 'react';
-import { Target } from 'lucide-react';
+import { Award, Clock, Target } from 'lucide-react';
 import { MeasureInfo, ScoreProgress } from '../types/music';
 import {
+  computeMeasureFreshness,
   computeMeasureMasteryPercent,
   computePhraseLadderState,
+  selectReviewDuePhrase,
   selectWeakestPhrase,
 } from '../engine/progressStore';
 import { MeasureSectionTag, RecurringPattern } from '../engine/structureAnalyzer';
@@ -17,9 +19,11 @@ interface MasteryHeatmapProps {
   highlightedPattern?: RecurringPattern | null;
   measureTags?: Record<number, MeasureSectionTag>;
   showSectionGuides?: boolean;
+  isColdRunActive?: boolean;
   onSelectMeasure: (measureNumber: number, extendRange: boolean) => void;
   onPracticeWeakest?: (startMeasure: number, endMeasure: number, reason: string) => void;
   onSelectLadderStep?: (stepId: 'lh' | 'rh' | 'wait_both' | 'rhythm_slow' | 'rhythm_target') => void;
+  onStartColdRun?: () => void;
 }
 
 function masteryToColor(pct: number): string {
@@ -39,14 +43,21 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
   highlightedPattern,
   measureTags,
   showSectionGuides = false,
+  isColdRunActive = false,
   onSelectMeasure,
   onPracticeWeakest,
   onSelectLadderStep,
+  onStartColdRun,
 }) => {
   const weakestRec = useMemo(
     () => selectWeakestPhrase(measures, progress, 3),
     [measures, progress],
   );
+  const reviewDueRec = useMemo(
+    () => selectReviewDuePhrase(measures, progress),
+    [measures, progress],
+  );
+  const latestColdRun = progress.coldRuns?.[0];
   const ladder = useMemo(
     () => computePhraseLadderState(measures, progress, startMeasure, endMeasure),
     [measures, progress, startMeasure, endMeasure],
@@ -86,6 +97,22 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
           )}
         </span>
         <div className="heatmap-actions-row">
+          {reviewDueRec && onPracticeWeakest && (
+            <button
+              type="button"
+              className="chip review-due-btn"
+              onClick={() =>
+                onPracticeWeakest(
+                  reviewDueRec.startMeasure,
+                  reviewDueRec.endMeasure,
+                  `Spaced Repetition: ${reviewDueRec.count} mastered bar${reviewDueRec.count > 1 ? 's' : ''} due for review (${reviewDueRec.oldestDays}d ago)`,
+                )
+              }
+              title={`Refresh ${reviewDueRec.count} mastered bar(s) not practiced in ${reviewDueRec.oldestDays}+ days`}
+            >
+              <Clock size={12} /> Review Due (mm.{reviewDueRec.startMeasure}–{reviewDueRec.endMeasure})
+            </button>
+          )}
           {weakestRec && onPracticeWeakest && (
             <button
               type="button"
@@ -100,6 +127,25 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
               title={weakestRec.reason}
             >
               <Target size={12} /> Weakest Bars (mm.{weakestRec.startMeasure}–{weakestRec.endMeasure})
+            </button>
+          )}
+          {onStartColdRun && measures.length > 0 && (
+            <button
+              type="button"
+              className={`chip cold-run-btn ${isColdRunActive ? 'active' : ''}`}
+              onClick={onStartColdRun}
+              title={
+                latestColdRun
+                  ? `Full-piece hint-free readiness test at 100% tempo (Last Cold Run: ${latestColdRun.overallScore}% @ ${latestColdRun.tempoPercent}%)`
+                  : 'Cold Run: test true performance readiness with a single full-piece Rhythm pass (hints OFF)'
+              }
+            >
+              <Award size={12} />{' '}
+              {isColdRunActive
+                ? 'Exit Cold Run'
+                : latestColdRun
+                  ? `Cold Run (Last ${latestColdRun.overallScore}%)`
+                  : 'Cold Run'}
             </button>
           )}
           {ladder.steps.length > 0 && (
@@ -135,13 +181,18 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
         {measures.map((m) => {
           const stat = progress.measures[m.number];
           const pct = computeMeasureMasteryPercent(stat);
+          const freshness = computeMeasureFreshness(stat);
           const inLoop = m.number >= startMeasure && m.number <= endMeasure;
           const isCurrent = m.number === activeMeasureNumber;
           const hl = highlightMap.get(m.number);
           const secTag = showSectionGuides ? measureTags?.[m.number] : undefined;
 
           const baseTip = stat
-            ? `m.${m.number} — Mastery ${pct}% | Wait best: ${stat.bestWaitScore}% | Rhythm best: ${stat.bestRhythmScore}% @ ${stat.bestTempoPercent}% tempo (${stat.attempts} tries)`
+            ? `m.${m.number} — Mastery ${pct}% | Wait best: ${stat.bestWaitScore}% | Rhythm best: ${stat.bestRhythmScore}% @ ${stat.bestTempoPercent}% tempo (${stat.attempts} tries)${
+                freshness.isReviewDue
+                  ? ` · Review Due (${Math.floor(freshness.daysSince)}d since last practice)`
+                  : ''
+              }`
             : `m.${m.number} — Not practiced yet`;
           const tooltip = hl
             ? `${baseTip} | ${hl.title} (${hl.occIndex === 0 ? '1st appearance' : `repeat #${hl.occIndex}`})`
@@ -168,7 +219,7 @@ export const MasteryHeatmap: React.FC<MasteryHeatmapProps> = ({
               onClick={(e) => onSelectMeasure(m.number, e.shiftKey)}
               className={`heatmap-cell ${inLoop ? 'in-loop' : ''} ${isCurrent ? 'is-current' : ''} ${
                 hl ? 'is-pattern-hl' : ''
-              }`}
+              } ${freshness.isReviewDue ? 'is-review-due' : ''}`}
               style={cellStyle}
             >
               {m.number}

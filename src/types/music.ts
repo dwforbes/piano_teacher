@@ -180,6 +180,41 @@ export interface LoopAttemptSummary {
   timingPoints?: TimingBiasPoint[];
 }
 
+export interface ColdRunRecord {
+  timestamp: number;
+  overallScore: number;
+  pitchAccuracy: number;
+  timingScore: number;
+  tempoPercent: number;
+  bpm: number;
+}
+
+export interface RecordedTakeNote {
+  midi: number;
+  startSec: number;
+  durationSec: number;
+  velocity: number;
+}
+
+export interface RecordedPedalEvent {
+  beat: number;
+  timeSec: number;
+  down: boolean;
+}
+
+export interface RecordedTake {
+  scoreId: string;
+  startMeasure: number;
+  endMeasure: number;
+  bpm: number;
+  tempoPercent: number;
+  durationSec: number;
+  userNotes: RecordedTakeNote[];
+  referenceNotes: RecordedTakeNote[];
+}
+
+export type PedalSegmentStatus = 'clean_syncopated' | 'harmonic_mud' | 'dry_gap' | 'pedal_up';
+
 export interface MeasureMastery {
   measureNumber: number;
   bestWaitScore: number;
@@ -192,6 +227,7 @@ export interface MeasureMastery {
 export interface ScoreProgress {
   scoreId: string;
   measures: Record<number, MeasureMastery>;
+  coldRuns?: ColdRunRecord[];
 }
 
 export interface KeyRangeConfig {

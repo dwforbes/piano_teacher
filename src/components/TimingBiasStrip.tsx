@@ -1,10 +1,15 @@
 import React from 'react';
-import { X } from 'lucide-react';
-import { LoopAttemptSummary } from '../types/music';
+import { Headphones, Play, Square, X } from 'lucide-react';
+import { LoopAttemptSummary, RecordedTake } from '../types/music';
 import { getTimingWindow } from '../engine/scoringEngine';
+import { TakePlaybackMode } from '../engine/takePlayer';
 
 interface TimingBiasStripProps {
   summary: LoopAttemptSummary;
+  recordedTake?: RecordedTake | null;
+  takePlaybackMode?: TakePlaybackMode;
+  onPlayTake?: (mode: 'user' | 'reference') => void;
+  onStopTake?: () => void;
   onDismiss: () => void;
 }
 
@@ -12,7 +17,14 @@ interface TimingBiasStripProps {
  * Compact Rushing vs. Dragging timeline plotted right after a Rhythm / Rhythm-Tap pass.
  * Each dot is a beat/note onset: above center = Early (rushing), below center = Late (dragging).
  */
-export const TimingBiasStrip: React.FC<TimingBiasStripProps> = ({ summary, onDismiss }) => {
+export const TimingBiasStrip: React.FC<TimingBiasStripProps> = ({
+  summary,
+  recordedTake,
+  takePlaybackMode = 'idle',
+  onPlayTake,
+  onStopTake,
+  onDismiss,
+}) => {
   const points = summary.timingPoints;
   if (!points || points.length === 0) return null;
 
@@ -180,6 +192,33 @@ export const TimingBiasStrip: React.FC<TimingBiasStripProps> = ({ summary, onDis
           );
         })}
       </svg>
+
+      {recordedTake && recordedTake.userNotes.length > 0 && onPlayTake && (
+        <div className="take-ab-controls" aria-label="Compare your recorded take against reference">
+          <button
+            type="button"
+            className={`btn btn-pill ${takePlaybackMode === 'user' ? 'active' : ''}`}
+            onClick={() =>
+              takePlaybackMode === 'user' ? onStopTake?.() : onPlayTake('user')
+            }
+            title="Hear your exact recorded MIDI timing, holds, and dynamics played back through the current instrument"
+          >
+            {takePlaybackMode === 'user' ? <Square size={11} /> : <Play size={11} />}
+            <span>{takePlaybackMode === 'user' ? 'Stop Take' : 'Hear Myself'}</span>
+          </button>
+          <button
+            type="button"
+            className={`btn btn-pill ${takePlaybackMode === 'reference' ? 'active' : ''}`}
+            onClick={() =>
+              takePlaybackMode === 'reference' ? onStopTake?.() : onPlayTake('reference')
+            }
+            title="Hear the exact score reference at the same tempo for instant A/B comparison"
+          >
+            {takePlaybackMode === 'reference' ? <Square size={11} /> : <Headphones size={11} />}
+            <span>{takePlaybackMode === 'reference' ? 'Stop Ref' : 'Reference'}</span>
+          </button>
+        </div>
+      )}
 
       <button
         type="button"
